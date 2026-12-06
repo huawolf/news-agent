@@ -321,16 +321,70 @@ class UserPreference(Base):
     """Per-user display preferences keyed by the verified manai-pic user id.
 
     This is deliberately separate from ``UserProfile``: the profile is a cache
-    of the identity provider, while this table is user-owned state.  Regions
-    and the display signal filters live together here so browser storage can be
-    mirrored without creating another per-purpose preference table.
+    of the identity provider, while this table is user-owned state. Regions,
+    language and the display signal filters live together here so browser
+    storage can be mirrored without creating another per-purpose preference
+    table.
     """
 
     __tablename__ = "user_preference"
 
     user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    language: Mapped[str] = mapped_column(String(8), default="", nullable=False)
     regions: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
     signal_settings: Mapped[Optional[dict]] = mapped_column(JSONType, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+
+class UserDelivery(Base):
+    """One user's push configuration.
+
+    The row owns the user's Feishu webhook and their own push switches,
+    schedule and limits. Defaults are copied from the instance-wide delivery
+    config when the row is created, so a user starts from the shared setup
+    and may then diverge from it.
+    """
+
+    __tablename__ = "user_delivery"
+
+    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    webhook_url: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    realtime_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    schedule_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    schedules: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    push_limits: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    last_scheduled_at: Mapped[Optional[datetime]] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+
+class UserApiKey(Base):
+    """One API key a user uses to upload signals to master.
+
+    The secret is stored as a hash, never in the clear: the settings page
+    shows it once when the key is created, and the list can only show a
+    prefix afterwards. A key belongs to exactly one user, so an upload is
+    attributed to the user who created it.
+    """
+
+    __tablename__ = "user_api_key"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    key_prefix: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    key_suffix: Mapped[str] = mapped_column(String(6), default="", nullable=False)
+    key_hash: Mapped[str] = mapped_column(
+        String(64), unique=True, index=True, nullable=False
+    )
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
 
@@ -356,6 +410,7 @@ class GithubPush(Base):
 
     __tablename__ = "github_push"
 
+    target_id: Mapped[str] = mapped_column(String(160), primary_key=True)
     url: Mapped[str] = mapped_column(String(512), primary_key=True)
     full_name: Mapped[str] = mapped_column(String(256), default="", nullable=False)
     pushed_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
@@ -373,6 +428,7 @@ class SignalPush(Base):
 
     __tablename__ = "signal_push"
 
+    target_id: Mapped[str] = mapped_column(String(160), primary_key=True)
     signal_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     url_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     title: Mapped[str] = mapped_column(Text, default="", nullable=False)
@@ -472,6 +528,8 @@ ALL_TABLES: List[type] = [
     DedupDuplicate,
     EnergyLedger,
     UserProfile,
+    UserDelivery,
+    UserApiKey,
     UserPreference,
     GithubCache,
     GithubPush,

@@ -49,8 +49,10 @@ from src.config import get_report_config
 from src.quotas import quota_window
 from src.ranking import calculate_final_score
 from src.translation import (
+    localize_entries,
     queue_missing_github_translations,
     queue_missing_translations,
+    store_reported_translation,
 )
 
 logger = logging.getLogger(__name__)
@@ -312,6 +314,27 @@ async def run_fetch_cycle(
     # Sectors come from the ``sector`` table, never from the seed file: a sector
     # disabled in the backoffice must disappear from the prompt and from the
     # allowed-name filter at the same time.
+    # Normalize every collected item into the two supported locales before
+    # scoring. The main table stores the configured locale; the source or
+    # complementary translation is stored alongside it.
+    localized = {}
+    if is_master:
+        try:
+            localized = await localize_entries(unique_entries, config)
+        except Exception as error:  # noqa: BLE001 - preserve the fetch pipeline
+            logger.warning(
+                "collection localization failed size=%d error=%s",
+                len(unique_entries),
+                error,
+            )
+    for entry in unique_entries:
+        variant = localized.get(str(entry.get("link") or ""))
+        if not variant:
+            continue
+        entry["title"] = variant.get("title") or entry.get("title", "")
+        entry["summary"] = variant.get("summary") or entry.get("summary", "")
+        entry["_localized"] = variant
+
     sectors = enabled_sector_specs(session)
     if not sectors:
         raise RuntimeError("no enabled sector in the sector table; run the seed first")
@@ -367,15 +390,21 @@ async def run_fetch_cycle(
         )
         session.flush()
         refresh_sqlite_fts(session, [row.url_hash])
+        localized_entry = entry.get("_localized") or {}
+        translation = localized_entry.get("translation") or {}
+        translation_completed = bool(
+            translation.get("locale") and translation.get("title")
+        )
+        if translation_completed:
+            store_reported_translation(session, row.id, str(translation["locale"]), translation)
         if hidden:
             report.hidden += 1
         else:
-            inserted_ids.append(row.id)
+            if not translation_completed:
+                inserted_ids.append(row.id)
             report.inserted += 1
 
-    # Master-local signals are already in the main locale, so every configured
-    # target locale is queued. A slaver never queues: it stores one language and
-    # the worker is disabled outside master mode anyway.
+    # Signals without a completed inline translation fall back to the queue.
     if is_master and inserted_ids:
         report.translations_queued = queue_missing_translations(
             session, inserted_ids, config

@@ -102,17 +102,35 @@ def create_backend_indexes(engine: Optional[Engine] = None) -> None:
     if is_postgres(engine):
         with engine.begin() as conn:
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+            # ``gin_trgm_ops`` belongs to the schema that holds the extension,
+            # which is not necessarily this instance's schema: a database that
+            # already carries ``pg_trgm`` for another application keeps it
+            # there. The operator class is therefore addressed explicitly, or
+            # the index creation fails with "operator class does not exist".
+            row = conn.execute(
+                text(
+                    "SELECT n.nspname FROM pg_extension e "
+                    "JOIN pg_namespace n ON n.oid = e.extnamespace "
+                    "WHERE e.extname = 'pg_trgm'"
+                )
+            ).first()
+            extension_schema = str(row[0]) if row else ""
+            opclass = (
+                f'"{extension_schema}".gin_trgm_ops'
+                if extension_schema
+                else "gin_trgm_ops"
+            )
             conn.execute(
                 text(
                     f'CREATE INDEX IF NOT EXISTS ix_signal_title_search_trgm '
-                    f'ON {table} USING gin (title_search gin_trgm_ops) '
+                    f'ON {table} USING gin (title_search {opclass}) '
                     f'WHERE score >= {VISIBLE_SCORE_FLOOR:g}'
                 )
             )
             conn.execute(
                 text(
                     f'CREATE INDEX IF NOT EXISTS ix_signal_content_search_trgm '
-                    f'ON {table} USING gin (content_search gin_trgm_ops) '
+                    f'ON {table} USING gin (content_search {opclass}) '
                     f'WHERE score >= {VISIBLE_SCORE_FLOOR:g}'
                 )
             )

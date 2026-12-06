@@ -50,6 +50,14 @@ DEFAULT_PROMPT = "prompts/translate_signal.md"
 MAX_ITEM_CHARS = 1200
 
 
+def detect_content_locale(text: str) -> str:
+    """Return ``zh`` or ``en`` using a conservative script heuristic."""
+    sample = (text or "")[:2000]
+    cjk = sum(1 for char in sample if "\u3400" <= char <= "\u9fff")
+    letters = sum(1 for char in sample if char.isalpha())
+    return "zh" if letters and cjk / max(letters, 1) >= 0.12 else "en"
+
+
 def queue_missing_translations(
     session: Session, signal_ids: Sequence[str], config: Dict
 ) -> int:
@@ -160,7 +168,7 @@ def _parse_translation_response(response: str) -> List[Dict]:
 
 
 async def translate_items(
-    items: List[Dict], locale: str, config: Dict
+    items: List[Dict], locale: str, config: Dict, source_language: str = ""
 ) -> Dict[str, Dict]:
     """Translate a batch of ``{link, title, summary, keywords}`` items.
 
@@ -186,6 +194,9 @@ async def translate_items(
     prompt = load_prompt(
         prompt_path,
         target_language=LOCALE_NAMES.get(locale, locale),
+        source_language=LOCALE_NAMES.get(
+            source_language, source_language or "auto-detected"
+        ),
         items_json=json.dumps(payload, ensure_ascii=False, indent=2),
     )
     response = await call_llm(prompt, llm_config, response_format={"type": "json_object"})
@@ -207,8 +218,84 @@ async def translate_items(
             "title": title,
             "summary": str(row.get("summary") or "").strip(),
             "keywords": normalize_str_list(row.get("keywords"))[:10],
+            "source_title": str(row.get("source_title") or "").strip(),
+            "source_summary": str(row.get("source_summary") or "").strip(),
+            "source_keywords": normalize_str_list(row.get("source_keywords"))[:10],
         }
     return results
+
+
+async def localize_entries(entries: List[Dict], config: Dict) -> Dict[str, Dict]:
+    """Create source- and target-language variants for collected entries.
+
+    The main table receives the configured output locale. The complementary
+    locale and the source-language keywords are retained for the translation
+    table. Both locally collected and MCP-reported signals use this path.
+    """
+    if not entries:
+        return {}
+    main_locale = get_output_language(config)
+    other_locale = "en" if main_locale == "zh" else "zh"
+    grouped: Dict[str, List[Dict]] = {"zh": [], "en": []}
+    for entry in entries:
+        source_locale = detect_content_locale(
+            f"{entry.get('title', '')} {entry.get('summary', '')} {entry.get('content', '')}"
+        )
+        grouped[source_locale].append(entry)
+
+    localized: Dict[str, Dict] = {}
+    batch_size = max(1, int(get_translation_config(config)["batch_size"]))
+    for source_locale, source_entries in grouped.items():
+        target_locale = other_locale if source_locale == main_locale else main_locale
+        for start in range(0, len(source_entries), batch_size):
+            chunk = source_entries[start : start + batch_size]
+            results = await translate_items(
+                [
+                    {
+                        "link": entry.get("link", ""),
+                        "title": entry.get("title", ""),
+                        "summary": entry.get("summary") or str(entry.get("content") or "")[:800],
+                    }
+                    for entry in chunk
+                ],
+                target_locale,
+                config,
+                source_language=source_locale,
+            )
+            for entry in chunk:
+                result = results.get(entry.get("link") or "")
+                if result is None:
+                    continue
+                source_title = result.get("source_title") or entry.get("title", "")
+                source_summary = result.get("source_summary") or entry.get("summary", "")
+                source_keywords = result.get("source_keywords") or []
+                if source_locale != main_locale:
+                    main_title = result.get("title") or entry.get("title", "")
+                    main_summary = result.get("summary") or entry.get("summary", "")
+                    translation = {
+                        "locale": source_locale,
+                        "title": source_title,
+                        "summary": source_summary,
+                        "keywords": source_keywords,
+                    }
+                else:
+                    main_title = entry.get("title", "")
+                    main_summary = entry.get("summary", "")
+                    translation = {
+                        "locale": target_locale,
+                        "title": result.get("title", ""),
+                        "summary": result.get("summary", ""),
+                        "keywords": result.get("keywords") or [],
+                    }
+                localized[str(entry.get("link") or "")] = {
+                    "source_locale": source_locale,
+                    "target_locale": target_locale,
+                    "title": main_title,
+                    "summary": main_summary,
+                    "source_keywords": source_keywords,
+                    "translation": translation,
+                }
+    return localized
 
 
 async def _translate_chunk(

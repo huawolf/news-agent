@@ -30,6 +30,15 @@ DEFAULT_MIN_STORE_SCORE = 60
 #: The digest only carries signals that clear this floor (§5.3).
 DEFAULT_PUSH_MIN_SCORE = 80
 
+#: Timezone used when no push timezone has been configured yet, and the plans
+#: a fresh instance starts with. Both are the console's defaults and a user's
+#: defaults come from the same place, so every clock reads the same way.
+DEFAULT_DELIVERY_TIMEZONE = "Asia/Shanghai"
+DEFAULT_PUSH_SCHEDULES = (
+    {"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], "time": "09:00"},
+    {"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], "time": "17:00"},
+)
+
 #: Each reporter may send at most this many candidates into LLM scoring per
 #: local calendar day. The cap counts requests, not stored rows.
 DEFAULT_DAILY_SCORING_LIMIT = 100
@@ -220,6 +229,11 @@ def get_push_limits(config: Dict) -> Dict:
     }
 
 
+def get_delivery_timezone(config: Dict) -> str:
+    """The instance-wide timezone push schedules are read in."""
+    return str((config.get("delivery") or {}).get("timezone") or DEFAULT_DELIVERY_TIMEZONE)
+
+
 def get_report_config(config: Dict) -> Dict:
     report = dict(config.get("report") or {})
     return {
@@ -233,15 +247,6 @@ def get_report_config(config: Dict) -> Dict:
             report.get("quota_timezone", DEFAULT_QUOTA_TIMEZONE)
         ).strip()
         or DEFAULT_QUOTA_TIMEZONE,
-        # Shared ingestion key for the separate yield-pool upload path. It is
-        # not a manai-pic JWT and grants no user identity: the yield tool only
-        # uses it to authorize a full snapshot replacement.
-        "reporter_key": str(
-            os.environ.get("REPORTER_KEY")
-            or os.environ.get("reporter_key")
-            or report.get("reporter_key")
-            or ""
-        ).strip(),
     }
 
 

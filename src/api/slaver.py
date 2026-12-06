@@ -25,6 +25,7 @@ from src.db.repositories import (
     recent_signals,
     reassign_source_owner,
     replace_watchlist,
+    set_user_language,
     set_user_regions,
     set_user_signal_settings,
     set_setting,
@@ -237,10 +238,14 @@ def put_my_preferences(request: Request, payload: dict = Body(...)) -> dict:
         if not user_id:
             raise HTTPException(status_code=401, detail="login required")
         if not isinstance(payload, dict) or (
-            "regions" not in payload and "signal_settings" not in payload
+            "language" not in payload
+            and "regions" not in payload
+            and "signal_settings" not in payload
         ):
             raise HTTPException(status_code=400, detail="preferences required")
         try:
+            if "language" in payload:
+                set_user_language(session, user_id, payload.get("language"))
             if "regions" in payload:
                 set_user_regions(session, user_id, payload.get("regions"))
             if "signal_settings" in payload:

@@ -8,6 +8,14 @@ The same SQLAlchemy 2.0 models and repositories support PostgreSQL, normally use
 
 Alembic owns schema history. Migrations live in `alembic/versions/` and run at startup before seed import. Programmatic Alembic runs must preserve existing loggers (`disable_existing_loggers=False`) so migrations do not disable fetch, adapter, or pipeline logs.
 
+### 5.1 Schema upgrade
+
+`python -m src.main migrate` brings any supported database to the current schema in one command: Alembic upgrades to head, the backend recall indexes are created, and the seed is imported. The installers call it before they register or restart the service, so a fresh machine and an existing machine converge on the same schema. The service bootstrap performs the same steps on every start, so the command is never required for correctness; it exists to surface a failure before the service is installed, and to report the applied revision.
+
+The command reads the DSN from `NEWS_AGENT_DATABASE_URL` or `database.url` in the active config, and the schema from `database.schema`. The schema is passed into the Alembic environment explicitly, so a deployment that runs with a custom config file or a custom schema still creates and stamps its tables in that schema. A failure prints a redacted diagnostic (the DSN password never appears in the output) and exits non-zero.
+
+PostgreSQL databases that host more than one application schema need one extra care: `pg_trgm` belongs to a single schema, and the recall indexes address its operator class by that schema, so the indexes are created even when the extension was installed by another schema.
+
 | Capability | PostgreSQL | SQLite |
 |---|---|---|
 | JSON columns | Native `JSONB` | `JSON` stored as text |
@@ -26,20 +34,22 @@ BM25 never uses PostgreSQL `ts_rank_cd` or SQLite FTS5 `bm25()`. Those score dif
 | `signal_translation` | Localized display layer for one signal. | `id`; `signal_id` with cascade delete; `locale`; localized title, summary, keywords, and search columns; `status`; `retry_count`; `last_error`; timestamps; unique `(signal_id, locale)`. |
 | `github_translation` | Localized display layer for a cached GitHub repository. | Composite key `(url, locale)`; `full_name`; localized `name` and `description`; `status`; `retry_count`; `last_error`; timestamps. No foreign key to `signal`. |
 | `sync_state` | Slaver pull cursors. | Singleton row; `scope = pull`; `last_pulled_at`; `last_translation_pulled_at`; `last_success_at`; `last_failure_at`. |
-| `watchlist` | Followed assets. | `id`; `owner`; `asset`; `asset_class`; `aliases`; `created_at`; unique `(owner, asset)`. Master uses `public`; slaver uses `user:0`. |
+| `watchlist` | Followed assets. | `id`; `owner`; `asset`; `asset_class`; `aliases`; `created_at`; unique `(owner, asset)`. Master uses `public` for the shared list and `user:<id>` for a user's own list; slaver uses `user:0`. |
 | `sector` | Configurable display grouping. | `id`; unique `name`; `keywords`; `sort_weight`; `enabled`; `sort_order`. |
 | `fetch_source` | Unified source registry. | `id`; `owner`; `kind`; `key`; `title`; `xml_url`; `enabled`; `params`; `etag`; `last_modified`; `last_fetched_at`; `last_error_at`; unique `(owner, kind, key)`. |
 | `yield_pool` | Latest raw yield snapshot. | `id`; `pool_name`; `url`; `reference`; `protocol`; `chain`; `tvl_usd`; `apy_30d`; `apy_today`; `expiry_date`; `reporter`; `recorded_at`; unique `(pool_name, chain, protocol)`. |
 | `peer_sync_state` | Master-side observation of each slaver. | `user_id`; `last_pulled_at`; `last_success_at`; `last_failure_at`; `updated_at`. |
 | `github_cache` | Latest GitHub Trending snapshot. | Singleton `id = latest`; `payload` JSON list; `fetched_at`. |
-| `github_push` | Repositories that appeared in a sent digest. | `url` primary key; `full_name`; `pushed_at`. |
-| `signal_push` | Signals that appeared in a sent digest. | `signal_id` primary key; `url_hash`; `title`; `section`; `locale`; `pushed_at`. No suppression window. |
+| `github_push` | Repositories that appeared in a sent digest. | Composite key `(target_id, url)`; `full_name`; `pushed_at`. The history is per push target. |
+| `signal_push` | Signals that appeared in a sent digest. | Composite key `(target_id, signal_id)`; `url_hash`; `title`; `section`; `locale`; `pushed_at`. No suppression window. The history is per push target, so two channels never suppress each other. |
 | `app_state` | Instance runtime marker. | Singleton; `seed_version`, displayed in the backoffice only. |
 | `dedup_duplicate` | Audit record for candidates judged duplicate. | `id`; `candidate_url`; `candidate_title`; `matched_signal_id`; `match_level`; `decided_by`; `bm25_score`; `confidence`; `reason`; `created_at`. |
 | `energy_ledger` | Append-only local energy accounting. | `id`; `user_id`; `event_type`; `signal_id`; `delta`; `balance_after`; `created_at`. |
 | `user_profile` | Local projection of a manai-pic user, not an account store. | `user_id` primary key; `username`; stable editable `display_name`; `membership`; `energy_cached`; `self_code`; `is_admin`; `last_seen_at`. |
 | `reporter_scoring_usage` | Daily LLM scoring quota. | Composite key `(user_id, usage_date)`; `scored_count`; `updated_at`. |
-| `user_preference` | User-owned display preferences. | `user_id` primary key; `regions` JSON list; `signal_settings` JSON object; `updated_at`. |
+| `user_preference` | User-owned display preferences. | `user_id` primary key; `language` (`zh`, `en`, or empty for a legacy row); `regions` JSON list; `signal_settings` JSON object; `updated_at`. |
+| `user_delivery` | One user's push configuration. | `user_id` primary key; `webhook_url`; `enabled`; `realtime_enabled`; `schedule_enabled`; `timezone`; `schedules` JSON list; `push_limits` JSON object; `last_scheduled_at`; timestamps. The webhook is stored as given, without encryption. |
+| `user_api_key` | One upload credential a user created. | `id` primary key; `user_id`; `name`; `key_prefix`; `key_suffix`; `key_hash` (SHA-256, unique); `last_used_at`; timestamps. The complete secret is never stored: it is returned once when the key is created, while the prefix and suffix remain available for the masked list display. |
 | `local_setting` | Slaver-only local runtime state. | `key` primary key; `value`; `updated_at`. Stores values such as the saved JWT, user id, and login state; never written to `config.json`. |
 
 ### 5.2 Signal indexes and visibility

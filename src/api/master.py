@@ -1,25 +1,30 @@
 from __future__ import annotations
 
-import json
+import re
 from datetime import datetime, timedelta, timezone
-from typing import Annotated
+from typing import Annotated, Optional
 from uuid import uuid4
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from sqlalchemy import select
-from src.api.dependencies import admin_identity, current_identity
+from src.api.dependencies import admin_identity, current_identity, optional_identity
 from src.api.serializers import sector_item, signal_items, source_item, translation_item, watchlist_item, yield_pool_item
 from src.auth import Identity
 from src.config import get_content_languages, get_output_language, get_sync_config, MAX_PREFERENCE_CHARS
 from src.db.models import GithubCache, Sector, Signal, UserProfile
 from src.db.repositories import (
     dedup_stats,
+    create_user_api_key,
     create_source,
+    delete_user_api_key,
     delete_yield_pools as delete_yield_pool_rows,
     delete_source,
     energy_balance,
-    get_setting,
     get_user_profile,
+    get_user_api_key,
+    get_user_language,
     get_signal_by_id,
     get_user_preferences,
     github_translations_for,
@@ -29,12 +34,15 @@ from src.db.repositories import (
     list_sectors,
     list_sources,
     list_user_profiles,
+    list_user_api_keys,
     list_watchlist,
     list_yield_pools as list_yield_pool_rows,
     record_peer_sync,
+    rename_user_api_key,
     recent_signals,
     replace_watchlist,
     set_user_regions,
+    set_user_language,
     set_user_signal_settings,
     signals_between,
     public_display_name,
@@ -50,16 +58,113 @@ from src.watchlist_summary import watchlist_asset_summary
 
 router = APIRouter()
 
-#: On master the watchlist *is* the portal's public list (§4.1): one shared row
-#: set, not one per user. Scoping it by ``user:<id>`` left
-#: ``/api/server/signals?asset=…`` matching against a nonexistent owner and
-#: therefore always returning an empty page.
+#: The shared watchlist every user falls back to (§4.1). It is the portal's
+#: public list and the list the backoffice edits.
 WATCHLIST_OWNER = "public"
 WATCHLIST_ASSET_CLASS_WHITELIST = frozenset({"stock", "crypto", "commodity"})
 
+#: Weekday names and the time format the user settings page edits.
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+TIME_OF_DAY_PATTERN = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+
+
+def _validate_feishu_webhook(value: str) -> None:
+    parsed = urlsplit(value)
+    if (
+        len(value) > 2048
+        or any(char in value for char in "\r\n\x00")
+        or parsed.scheme != "https"
+        or parsed.hostname not in {"open.feishu.cn", "open.larksuite.com"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in (None, 443)
+        or not parsed.path.startswith("/open-apis/bot/v2/hook/")
+    ):
+        raise HTTPException(status_code=400, detail="invalid Feishu webhook")
+
+
+def _delivery_payload(row) -> dict:
+    """The user's delivery settings, with the webhook masked."""
+    webhook = str(row.webhook_url or "")
+    return {
+        "webhook_url": webhook,
+        "webhook_configured": bool(webhook.strip()),
+        "enabled": bool(row.enabled),
+        "realtime_enabled": bool(row.realtime_enabled),
+        "schedule_enabled": bool(row.schedule_enabled),
+        "timezone": str(row.timezone or "UTC"),
+        "schedules": [dict(item) for item in (row.schedules or [])],
+        "push_limits": dict(row.push_limits or {}),
+    }
+
+
+def _validate_user_schedules(schedules) -> list:
+    """Normalise the weekday + time rows a user may schedule."""
+    if not isinstance(schedules, list):
+        raise HTTPException(status_code=400, detail="invalid schedules")
+    normalized = []
+    for index, item in enumerate(schedules, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"invalid schedule: {index}")
+        days = item.get("days")
+        if (
+            not isinstance(days, list)
+            or not days
+            or any(not isinstance(day, str) or day.lower() not in WEEKDAYS for day in days)
+            or len({day.lower() for day in days}) != len(days)
+        ):
+            raise HTTPException(status_code=400, detail=f"invalid schedule days: {index}")
+        value = item.get("time")
+        if not isinstance(value, str) or not TIME_OF_DAY_PATTERN.fullmatch(value):
+            raise HTTPException(status_code=400, detail=f"invalid schedule time: {index}")
+        normalized.append(
+            {
+                "days": [day for day in WEEKDAYS if day in {d.lower() for d in days}],
+                "time": value,
+            }
+        )
+    return normalized
+
+
+def _validate_user_limits(limits) -> dict:
+    """Normalise the per-section caps a user may override."""
+    if not isinstance(limits, dict):
+        raise HTTPException(status_code=400, detail="invalid push limits")
+    cleaned = {}
+    for key in ("hot", "watchlist", "github", "max_per_topic"):
+        if key in limits and limits[key] is not None:
+            value = limits[key]
+            if not isinstance(value, int) or isinstance(value, bool) or not (0 <= value <= 100):
+                raise HTTPException(status_code=400, detail=f"invalid push limit: {key}")
+            cleaned[key] = value
+    if limits.get("min_score") is not None:
+        value = limits["min_score"]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not (0 <= float(value) <= 100):
+            raise HTTPException(status_code=400, detail="invalid push limit: min_score")
+        cleaned["min_score"] = float(value)
+    return cleaned
+
+
+def _personal_watchlist_owner(user_id: str) -> str:
+    """The owner key for one user's own watchlist."""
+    return f"user:{user_id}"
+
+
+def _watchlist_owner_for(session, identity: Optional[Identity]) -> str:
+    """Which watchlist the caller sees: their own, else the shared one.
+
+    The portal's Following tab is personalized: a user with their own assets
+    sees those, everyone else sees the shared list.
+    """
+    if identity is not None:
+        personal = _personal_watchlist_owner(identity.user_id)
+        if list_watchlist(session, personal):
+            return personal
+    return WATCHLIST_OWNER
+
 
 @router.get("/api/server/signals")
-def public_signals(
+async def public_signals(
     request: Request,
     group: str = "all",
     sector: str | None = None,
@@ -71,6 +176,7 @@ def public_signals(
     locale: str | None = None,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 50,
+    identity: Optional[Identity] = Depends(optional_identity),
 ) -> dict:
     if group not in {"all", "hot", "watchlist"}:
         raise HTTPException(status_code=400, detail="invalid group")
@@ -91,6 +197,7 @@ def public_signals(
     content_locale = resolve_locale(locale, config)
     main_locale = get_output_language(config)
     with session_scope() as session:
+        watchlist_owner = _watchlist_owner_for(session, identity)
         enabled_sectors = list_sectors(session, enabled_only=True)
         allowed_names = {row.name for row in enabled_sectors}
         if sector is not None and sector not in allowed_names:
@@ -107,7 +214,7 @@ def public_signals(
             direction=directions,
             min_final_score=min_score,
             asset_symbol=asset_symbol,
-            owner=WATCHLIST_OWNER if group == "watchlist" else None,
+            owner=watchlist_owner if group == "watchlist" else None,
             watchlist_only=group == "watchlist",
             query=q,
             limit=page_size + 1,
@@ -115,13 +222,13 @@ def public_signals(
             locale=content_locale,
             main_locale=main_locale,
         )
-        if group == "watchlist" and not list_watchlist(session, WATCHLIST_OWNER):
+        if group == "watchlist" and not list_watchlist(session, watchlist_owner):
             rows = []
         return {"items": signal_items(session, rows[:page_size], locale=content_locale, main_locale=main_locale), "page": page, "page_size": page_size, "has_more": len(rows) > page_size, "locale": content_locale, "available_locales": get_content_languages(config)}
 
 
 @router.get("/api/server/watchlist-assets")
-def public_watchlist_assets(
+async def public_watchlist_assets(
     request: Request,
     sector: str | None = None,
     q: str | None = None,
@@ -129,6 +236,7 @@ def public_watchlist_assets(
     regions: str | None = None,
     min_score: Annotated[float | None, Query(ge=0, le=100)] = None,
     locale: str | None = None,
+    identity: Optional[Identity] = Depends(optional_identity),
 ) -> dict:
     """Return the Following tab's watched assets with seven-day counts.
 
@@ -144,13 +252,14 @@ def public_watchlist_assets(
     content_locale = resolve_locale(locale, config)
     main_locale = get_output_language(config)
     with session_scope() as session:
+        watchlist_owner = _watchlist_owner_for(session, identity)
         allowed_names = {row.name for row in list_sectors(session, enabled_only=True)}
         if sector is not None and sector not in allowed_names:
             raise HTTPException(status_code=400, detail="invalid sector")
         return {
             "items": watchlist_asset_summary(
                 session,
-                WATCHLIST_OWNER,
+                watchlist_owner,
                 sector=sector,
                 direction=directions,
                 min_final_score=min_score,
@@ -261,29 +370,6 @@ def public_sectors() -> dict:
         return {"items": [sector_item(row) for row in list_sectors(session, enabled_only=True)]}
 
 
-@router.get("/api/server/latest-digest")
-def latest_digest(request: Request, locale: str | None = None) -> dict:
-    config = request.app.state.config
-    content_locale = resolve_locale(locale, config)
-    main_locale = get_output_language(config)
-    # Imported here: src.push.digest imports this module's serialisers, so a
-    # top-level import would be circular.
-    from src.push.digest import digest_key
-
-    # Every locale has its own digest; the main locale also keeps the legacy
-    # key for readers that predate the per-locale split.
-    key = "latest_digest" if content_locale == main_locale else digest_key(content_locale)
-    with session_scope() as session:
-        raw = get_setting(session, key, "")
-    if not raw:
-        return {"found": False, "items": [], "generated_at": None, "locale": content_locale}
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return {"found": False, "items": [], "generated_at": None, "locale": content_locale}
-    return {"found": True, **payload}
-
-
 @router.get("/api/sync/signals")
 async def sync_signals(
     request: Request,
@@ -389,6 +475,224 @@ async def get_my_preferences(identity: Identity = Depends(current_identity)) -> 
         return get_user_preferences(session, identity.user_id)
 
 
+@router.get("/api/me/delivery")
+async def get_my_delivery(request: Request, identity: Identity = Depends(current_identity)) -> dict:
+    """The caller's push settings.
+
+    The row is created on first read from the shared defaults, so a new user
+    starts with the instance's schedule and limits as a copy they can change.
+    """
+    from src.push.delivery import ensure_user_delivery
+
+    with session_scope() as session:
+        row = ensure_user_delivery(session, request.app.state.config, identity.user_id)
+        return _delivery_payload(row)
+
+
+@router.put("/api/me/profile")
+async def put_my_profile(
+    payload: dict = Body(...),
+    identity: Identity = Depends(current_identity),
+) -> dict:
+    """Save the caller's public display name.
+
+    The display name is the name News Agent shows for this user: on the
+    portal, on a reporter profile and in a push message. It is the same
+    field the reporter profile uses, so one user has one public name.
+    """
+    from src.api.reporters import DISPLAY_NAME_RE
+    from src.db.repositories import set_user_display_name
+
+    name = str(payload.get("display_name") or "").strip() if isinstance(payload, dict) else ""
+    if not DISPLAY_NAME_RE.fullmatch(name):
+        raise HTTPException(status_code=400, detail="invalid display_name")
+    with session_scope() as session:
+        row = set_user_display_name(session, identity.user_id, name)
+        return {"user_id": identity.user_id, "display_name": row.display_name}
+
+
+def _api_key_payload(row) -> dict:
+    """One API key as the settings page sees it.
+
+    The secret is not part of this shape: it exists only in the response that
+    creates the key.
+    """
+    masked = (
+        f"{row.key_prefix}...{row.key_suffix}"
+        if row.key_prefix and row.key_suffix
+        else row.key_prefix
+    )
+    return {
+        "id": row.id,
+        "name": row.name,
+        "prefix": row.key_prefix,
+        "masked_key": masked,
+        "created_at": row.created_at.isoformat() if row.created_at else "",
+        "created_at_utc": (
+            row.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+            if row.created_at
+            else ""
+        ),
+        "last_used_at": row.last_used_at.isoformat() if row.last_used_at else "",
+    }
+
+
+@router.get("/api/me/api-keys")
+async def get_my_api_keys(identity: Identity = Depends(current_identity)) -> dict:
+    """The caller's upload keys."""
+    with session_scope() as session:
+        rows = list_user_api_keys(session, identity.user_id)
+        return {"items": [_api_key_payload(row) for row in rows]}
+
+
+@router.post("/api/me/api-keys")
+async def post_my_api_key(
+    payload: dict = Body(default={}),
+    identity: Identity = Depends(current_identity),
+) -> dict:
+    """Create an upload key for the caller.
+
+    The secret is returned once, in this response. Only its hash is stored,
+    so a lost key is replaced by a new one rather than recovered.
+    """
+    from src.api_keys import (
+        MAX_KEYS_PER_USER,
+        generate_api_key,
+        valid_key_name,
+    )
+
+    name = str((payload or {}).get("name") or "").strip()
+    if not valid_key_name(name):
+        raise HTTPException(status_code=400, detail="invalid name")
+    secret = generate_api_key()
+    with session_scope() as session:
+        existing = list_user_api_keys(session, identity.user_id)
+        if len(existing) >= MAX_KEYS_PER_USER:
+            raise HTTPException(status_code=400, detail="too many api keys")
+        row = create_user_api_key(session, identity.user_id, name, secret)
+        return {**_api_key_payload(row), "key": secret}
+
+
+@router.patch("/api/me/api-keys/{key_id}")
+async def patch_my_api_key(
+    key_id: str,
+    payload: dict = Body(default={}),
+    identity: Identity = Depends(current_identity),
+) -> dict:
+    """Rename one of the caller's keys."""
+    from src.api_keys import valid_key_name
+
+    name = str((payload or {}).get("name") or "").strip()
+    if not valid_key_name(name):
+        raise HTTPException(status_code=400, detail="invalid name")
+    with session_scope() as session:
+        row = get_user_api_key(session, key_id)
+        if row is None or row.user_id != identity.user_id:
+            raise HTTPException(status_code=404, detail="api key not found")
+        row = rename_user_api_key(session, key_id, name)
+        return _api_key_payload(row)
+
+
+@router.delete("/api/me/api-keys/{key_id}")
+async def delete_my_api_key(
+    key_id: str,
+    identity: Identity = Depends(current_identity),
+) -> dict:
+    """Delete one of the caller's keys. The secret stops working at once."""
+    with session_scope() as session:
+        row = get_user_api_key(session, key_id)
+        if row is None or row.user_id != identity.user_id:
+            raise HTTPException(status_code=404, detail="api key not found")
+        delete_user_api_key(session, key_id)
+        return {"deleted": True}
+
+
+@router.put("/api/me/delivery")
+async def put_my_delivery(
+    request: Request,
+    payload: dict = Body(...),
+    identity: Identity = Depends(current_identity),
+) -> dict:
+    """Save the caller's push settings."""
+    from src.push.delivery import ensure_user_delivery
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="invalid payload")
+    webhook = payload.get("webhook_url")
+    if webhook is not None:
+        if not isinstance(webhook, str):
+            raise HTTPException(status_code=400, detail="invalid webhook")
+        webhook = webhook.strip()
+        if webhook:
+            _validate_feishu_webhook(webhook)
+    timezone_name = payload.get("timezone")
+    if timezone_name is not None:
+        timezone_name = str(timezone_name).strip()
+        try:
+            ZoneInfo(timezone_name)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid timezone") from exc
+    schedules = payload.get("schedules")
+    if schedules is not None:
+        schedules = _validate_user_schedules(schedules)
+    push_limits = payload.get("push_limits")
+    if push_limits is not None:
+        push_limits = _validate_user_limits(push_limits)
+
+    with session_scope() as session:
+        row = ensure_user_delivery(session, request.app.state.config, identity.user_id)
+        if webhook is not None:
+            row.webhook_url = webhook
+        for key in ("enabled", "realtime_enabled", "schedule_enabled"):
+            if key in payload:
+                if not isinstance(payload[key], bool):
+                    raise HTTPException(status_code=400, detail=f"{key} must be a boolean")
+                setattr(row, key, payload[key])
+        if timezone_name is not None:
+            row.timezone = timezone_name
+        if schedules is not None:
+            row.schedules = schedules
+        if push_limits is not None:
+            row.push_limits = {**(row.push_limits or {}), **push_limits}
+        row.updated_at = datetime.now(timezone.utc)
+        return _delivery_payload(row)
+
+
+@router.post("/api/me/delivery/test")
+async def test_my_delivery(
+    request: Request,
+    payload: dict = Body(default={}),
+    identity: Identity = Depends(current_identity),
+) -> dict:
+    """Send a test message to the caller's own webhook."""
+    from src.push.delivery import ensure_user_delivery
+    from src.push.feishu import FeishuPlatform
+
+    webhook = str((payload or {}).get("webhook_url") or "").strip()
+    with session_scope() as session:
+        if not webhook:
+            row = ensure_user_delivery(session, request.app.state.config, identity.user_id)
+            webhook = str(row.webhook_url or "").strip()
+    if not webhook:
+        raise HTTPException(status_code=400, detail="complete the webhook URL first")
+    _validate_feishu_webhook(webhook)
+    with session_scope() as session:
+        language = get_user_language(session, identity.user_id) or get_output_language(
+            request.app.state.config
+        )
+    test_message = (
+        "测试消息：News Agent 推送已配置成功。"
+        if language == "zh"
+        else "Test message: News Agent delivery is configured."
+    )
+    platform = FeishuPlatform({"enabled": True, "webhookUrl": webhook, "request_timeout": 15})
+    try:
+        await platform.send(test_message, "News Agent")
+    except Exception:  # noqa: BLE001 - do not expose webhook URLs in errors
+        return {"ok": False, "message": "Feishu delivery failed"}
+    return {"ok": True, "message": "ok"}
+
+
 @router.put("/api/me/preferences")
 async def put_my_preferences(
     payload: dict = Body(...),
@@ -396,10 +700,12 @@ async def put_my_preferences(
 ) -> dict:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="invalid payload")
-    if "regions" not in payload and "signal_settings" not in payload:
+    if "language" not in payload and "regions" not in payload and "signal_settings" not in payload:
         raise HTTPException(status_code=400, detail="preferences required")
     with session_scope() as session:
         try:
+            if "language" in payload:
+                set_user_language(session, identity.user_id, payload.get("language"))
             if "regions" in payload:
                 set_user_regions(session, identity.user_id, payload.get("regions"))
             if "signal_settings" in payload:
@@ -413,7 +719,15 @@ async def put_my_preferences(
 @router.get("/api/me/watchlist")
 async def get_my_watchlist(identity: Identity = Depends(current_identity)) -> dict:
     with session_scope() as session:
-        return {"items": [watchlist_item(row) for row in list_watchlist(session, WATCHLIST_OWNER)]}
+        owner = _personal_watchlist_owner(identity.user_id)
+        return {
+            "items": [watchlist_item(row) for row in list_watchlist(session, owner)],
+            # The shared list is what the user falls back to, so the page can
+            # say which assets apply when their own list is empty.
+            "fallback_items": [
+                watchlist_item(row) for row in list_watchlist(session, WATCHLIST_OWNER)
+            ],
+        }
 
 
 @router.put("/api/me/watchlist")
@@ -423,13 +737,62 @@ async def put_my_watchlist(payload: dict = Body(...), identity: Identity = Depen
         raise HTTPException(status_code=400, detail="items must be a list")
     _validate_watchlist(items)
     with session_scope() as session:
-        rows = replace_watchlist(session, WATCHLIST_OWNER, items)
+        rows = replace_watchlist(session, _personal_watchlist_owner(identity.user_id), items)
         return {"items": [watchlist_item(row) for row in rows]}
 
 
 @router.post("/api/me/watchlist")
 async def add_my_watchlist(request: Request, payload: dict = Body(...), identity: Identity = Depends(current_identity)) -> dict:
-    """Recognise one asset from pasted text and add it to the shared public list."""
+    """Recognise one asset from pasted text and add it to the caller's list."""
+    from src.api.console import extract_watchlist_assets
+    from src.db.repositories import upsert_watchlist_asset
+
+    text = str(payload.get("text") or "").strip()
+    if not text or len(text) > 2000:
+        raise HTTPException(status_code=400, detail="invalid text")
+    parsed = await extract_watchlist_assets(request, text)
+    with session_scope() as session:
+        owner = _personal_watchlist_owner(identity.user_id)
+        current = list_watchlist(session, owner)
+        if len({row.asset for row in current} | {item["asset"] for item in parsed}) > 100:
+            raise HTTPException(status_code=400, detail="too many watchlist items")
+        for item in parsed:
+            upsert_watchlist_asset(
+                session, owner, item["asset"], item["asset_class"], item["aliases"]
+            )
+        rows = list_watchlist(session, owner)
+        return {"items": [watchlist_item(row) for row in rows], "assets": [item["asset"] for item in parsed]}
+
+
+@router.get("/api/backoffice/watchlist")
+def get_shared_watchlist(_: Identity = Depends(admin_identity)) -> dict:
+    """The shared watchlist every user falls back to."""
+    with session_scope() as session:
+        return {"items": [watchlist_item(row) for row in list_watchlist(session, WATCHLIST_OWNER)]}
+
+
+@router.put("/api/backoffice/watchlist")
+def put_shared_watchlist(
+    payload: dict = Body(...),
+    _: Identity = Depends(admin_identity),
+) -> dict:
+    """Replace the shared watchlist from the backoffice."""
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise HTTPException(status_code=400, detail="items must be a list")
+    _validate_watchlist(items)
+    with session_scope() as session:
+        rows = replace_watchlist(session, WATCHLIST_OWNER, items)
+        return {"items": [watchlist_item(row) for row in rows]}
+
+
+@router.post("/api/backoffice/watchlist")
+async def add_shared_watchlist(
+    request: Request,
+    payload: dict = Body(...),
+    _: Identity = Depends(admin_identity),
+) -> dict:
+    """Recognise assets from pasted text and add them to the shared list."""
     from src.api.console import extract_watchlist_assets
     from src.db.repositories import upsert_watchlist_asset
 
@@ -443,10 +806,17 @@ async def add_my_watchlist(request: Request, payload: dict = Body(...), identity
             raise HTTPException(status_code=400, detail="too many watchlist items")
         for item in parsed:
             upsert_watchlist_asset(
-                session, WATCHLIST_OWNER, item["asset"], item["asset_class"], item["aliases"]
+                session,
+                WATCHLIST_OWNER,
+                item["asset"],
+                item["asset_class"],
+                item["aliases"],
             )
         rows = list_watchlist(session, WATCHLIST_OWNER)
-        return {"items": [watchlist_item(row) for row in rows], "assets": [item["asset"] for item in parsed]}
+        return {
+            "items": [watchlist_item(row) for row in rows],
+            "assets": [item["asset"] for item in parsed],
+        }
 
 
 @router.get("/api/backoffice/users")

@@ -17,7 +17,7 @@ from src.api.dependencies import admin_identity
 from src.api.master import router as master_router
 from src.api.reporters import router as reporters_router
 from src.api.slaver import router as slaver_router
-from src.api.ui import backoffice, portal, slaver_console
+from src.api.ui import backoffice, portal, slaver_console, user_settings
 from src.app_logging import configure_logging
 from src.config import get_mode, load_config
 from src.config import get_translation_config
@@ -31,6 +31,17 @@ from src.dedup.tokenizer import configure as configure_tokenizer
 from src.runtime import ensure_runtime_dirs
 
 logger = logging.getLogger(__name__)
+
+
+async def run_shared_push(session, config: dict, locale: str = "") -> dict:
+    """Push the shared digest to the instance's own channels.
+
+    The shared channels keep their instance-wide behaviour: one watchlist, one
+    limit set, one history scope per channel.
+    """
+    from src.push.runner import push_shared_channels
+
+    return await push_shared_channels(session, config, locale)
 
 
 def _slaver_backoffice(request: Request):
@@ -60,6 +71,10 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
         scheduler = AsyncIOScheduler()
         mcp_client = None
 
+        from src.push.runner import start_delivery_worker, stop_delivery_worker
+
+        await start_delivery_worker()
+
         async def execute_fetch_cycle():
             from src.orchestrator import run_slaver_fetch_cycle
             from src.pipeline import run_fetch_cycle
@@ -72,18 +87,22 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                     return None
                 user_id = owner.removeprefix("user:")
                 if mode == "master":
-                    return await run_fetch_cycle(session, app.state.config, owner=owner, is_master=True)
-                token = get_setting(session, "manai_pic_jwt", "")
-                from src.master_client import MasterMCPClient
-
-                if mcp_client is None:
-                    mcp_client = MasterMCPClient(app.state.config, token)
+                    report = await run_fetch_cycle(session, app.state.config, owner=owner, is_master=True)
                 else:
-                    await mcp_client.update_token(token)
-                return await run_slaver_fetch_cycle(
-                    session, app.state.config, owner=owner, user_id=user_id,
-                    token=token, mcp_client=mcp_client,
-                )
+                    token = get_setting(session, "manai_pic_jwt", "")
+                    from src.master_client import MasterMCPClient
+
+                    if mcp_client is None:
+                        mcp_client = MasterMCPClient(app.state.config, token)
+                    else:
+                        await mcp_client.update_token(token)
+                    report = await run_slaver_fetch_cycle(
+                        session, app.state.config, owner=owner, user_id=user_id,
+                        token=token, mcp_client=mcp_client,
+                    )
+            if mode == "master":
+                await run_realtime_push(report)
+            return report
 
         async def fetch_job() -> None:
             lock = app.state.fetch_lock
@@ -113,13 +132,57 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
             finally:
                 lock.release()
 
+        async def run_realtime_push(report) -> None:
+            if get_mode(app.state.config) != "master" or not report or not report.inserted:
+                return
+            from sqlalchemy import select
+            from src.db.models import Signal
+            from src.push.runner import run_realtime_delivery, submit_delivery
+
+            with session_scope() as session:
+                signal_ids = list(session.scalars(select(Signal.id).where(Signal.batch_id == report.batch_id)))
+            if not signal_ids:
+                return
+
+            async def job() -> None:
+                with session_scope() as session:
+                    await run_realtime_delivery(session, app.state.config, signal_ids=signal_ids)
+
+            # The realtime push joins the shared delivery stream, so it waits
+            # for a message already in flight instead of racing it.
+            if not submit_delivery(job):
+                await job()
+
         app.state.fetch_runner = execute_fetch_cycle
 
         async def push_job(locale: str = "") -> None:
-            from src.push.digest import push_digest
+            from src.push.runner import submit_delivery
 
-            with session_scope() as session:
-                await push_digest(session, app.state.config, locale)
+            async def job() -> None:
+                with session_scope() as session:
+                    await run_shared_push(session, app.state.config, locale)
+
+            if not submit_delivery(job):
+                await job()
+
+        async def user_push_job() -> None:
+            """Deliver the per-user scheduled digests whose time has come.
+
+            One job handles every user, so a user with a 09:00 slot and a user
+            with a 17:00 slot are served by the same scan: the job runs every
+            minute and each user is checked against their own timezone.
+            """
+            from src.push.runner import run_scheduled_delivery, submit_delivery
+            # The slot is decided when the scan runs, not when the message
+            # goes out: a queued delivery must not slide into the next slot.
+            now = datetime.now(timezone.utc)
+
+            async def job() -> None:
+                with session_scope() as session:
+                    await run_scheduled_delivery(session, app.state.config, now=now)
+
+            if not submit_delivery(job):
+                await job()
 
         async def translation_job() -> None:
             # Own session and own lock: the queue is shared with the fetch
@@ -166,6 +229,19 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
             for job in scheduler.get_jobs():
                 if job.id.startswith("push:"):
                     job.remove()
+            # Users may sit on their own timezone and their own times, so the
+            # per-user schedule is checked every minute instead of being
+            # registered as one cron job per user.
+            scheduler.add_job(
+                user_push_job,
+                "interval",
+                minutes=1,
+                id="push:users",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=60,
+            )
             delivery_config = app.state.config.get("delivery") or {}
             timezone_name = str(delivery_config.get("timezone") or "UTC")
             try:
@@ -216,6 +292,7 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
             else:
                 yield
         finally:
+            await stop_delivery_worker()
             if mcp_client is not None:
                 await mcp_client.close()
             if scheduler.running:
@@ -244,6 +321,9 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
             return portal("master", request)
 
         app.add_api_route("/", master_portal, methods=["GET"])
+        # The signed-in user's own settings page: display name, personal
+        # Feishu webhook, personal watchlist and personal push switches.
+        app.add_api_route("/settings", user_settings, methods=["GET"])
     else:
         app.include_router(slaver_router)
         def slaver_portal(request: Request):

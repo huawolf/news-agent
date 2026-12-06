@@ -35,6 +35,8 @@ from src.db.models import (
     Sector,
     SyncState,
     UserPreference,
+    UserApiKey,
+    UserDelivery,
     UserProfile,
     VISIBLE_SCORE_FLOOR,
     Watchlist,
@@ -44,7 +46,12 @@ from src.db.base import utcnow
 from src.db.session import is_postgres
 from src.dedup.tokenizer import build_search_text, tokenize
 from src.llm import normalize_assets, normalize_watchlist_aliases
-from src.preferences import clean_signal_settings, normalize_signal_settings
+from src.preferences import (
+    clean_signal_settings,
+    clean_user_language,
+    normalize_signal_settings,
+    normalize_user_language,
+)
 from src.regions import DEFAULT_USER_REGIONS, clean_user_regions, normalize_user_regions
 
 TRANSLATION_PENDING = "pending"
@@ -1483,6 +1490,12 @@ def get_user_signal_settings(session: Session, user_id: str) -> Dict:
     return clean_signal_settings(row.signal_settings)
 
 
+def get_user_language(session: Session, user_id: str) -> str:
+    """Return the user's selected output language, or empty for legacy rows."""
+    row = session.get(UserPreference, user_id)
+    return clean_user_language(row.language) if row is not None else ""
+
+
 def get_user_preferences(session: Session, user_id: str) -> Dict:
     """Return both preference blocks and whether the account row exists.
 
@@ -1493,11 +1506,13 @@ def get_user_preferences(session: Session, user_id: str) -> Dict:
     row = session.get(UserPreference, user_id)
     if row is None:
         return {
+            "language": "",
             "regions": clean_user_regions(None),
             "signal_settings": None,
             "initialized": False,
         }
     return {
+        "language": clean_user_language(row.language),
         "regions": clean_user_regions(row.regions),
         "signal_settings": (
             clean_signal_settings(row.signal_settings)
@@ -1517,6 +1532,26 @@ def set_user_regions(session: Session, user_id: str, regions: Sequence[str]) -> 
         session.add(UserPreference(user_id=user_id, regions=normalized, updated_at=now))
     else:
         row.regions = normalized
+        row.updated_at = now
+    return normalized
+
+
+def set_user_language(session: Session, user_id: str, language: str) -> str:
+    """Persist the portal language selected by the user."""
+    normalized = normalize_user_language(language)
+    row = session.get(UserPreference, user_id)
+    now = datetime.now(timezone.utc)
+    if row is None:
+        session.add(
+            UserPreference(
+                user_id=user_id,
+                language=normalized,
+                regions=list(DEFAULT_USER_REGIONS),
+                updated_at=now,
+            )
+        )
+    else:
+        row.language = normalized
         row.updated_at = now
     return normalized
 
@@ -1759,12 +1794,21 @@ def mark_github_translation_completed(
 #: How long a pushed repo stays suppressed from later digests.
 GITHUB_PUSH_WINDOW_DAYS = 30
 
+# Legacy target id for the instance-wide push history.
+PUBLIC_TARGET = "telegram:public"
+
 
 def _github_full_name(item: Dict) -> str:
     return str(item.get("full_name") or item.get("title") or "").strip()
 
 
-def record_github_pushes(session: Session, items: List[Dict], *, pushed_at: Optional[datetime] = None) -> int:
+def record_github_pushes(
+    session: Session,
+    items: List[Dict],
+    *,
+    target_id: str = PUBLIC_TARGET,
+    pushed_at: Optional[datetime] = None,
+) -> int:
     """Upsert the repos a pushed digest actually contained.
 
     ``pushed_at`` defaults to now; re-pushing the same repo inside a multi
@@ -1776,10 +1820,17 @@ def record_github_pushes(session: Session, items: List[Dict], *, pushed_at: Opti
         url = str(item.get("url") or "").strip()
         if not url:
             continue
-        row = session.get(GithubPush, url)
+        row = session.get(GithubPush, {"target_id": target_id, "url": url})
         full_name = _github_full_name(item)
         if row is None:
-            session.add(GithubPush(url=url, full_name=full_name, pushed_at=stamp))
+            session.add(
+                GithubPush(
+                    target_id=target_id,
+                    url=url,
+                    full_name=full_name,
+                    pushed_at=stamp,
+                )
+            )
         else:
             row.full_name = full_name
             row.pushed_at = stamp
@@ -1788,17 +1839,28 @@ def record_github_pushes(session: Session, items: List[Dict], *, pushed_at: Opti
 
 
 def pushed_github_urls(
-    session: Session, *, window_days: int = GITHUB_PUSH_WINDOW_DAYS
+    session: Session,
+    *,
+    target_id: str = PUBLIC_TARGET,
+    window_days: int = GITHUB_PUSH_WINDOW_DAYS,
 ) -> set:
     """URLs pushed within the sliding window — these are filtered from digests."""
     since = datetime.now(timezone.utc) - timedelta(days=max(0, window_days))
-    return set(session.scalars(select(GithubPush.url).where(GithubPush.pushed_at >= since)))
+    return set(
+        session.scalars(
+            select(GithubPush.url).where(
+                GithubPush.target_id == target_id,
+                GithubPush.pushed_at >= since,
+            )
+        )
+    )
 
 
 def record_signal_pushes(
     session: Session,
     items: List[Dict],
     *,
+    target_id: str = PUBLIC_TARGET,
     section: str = "",
     locale: str = "",
     pushed_at: Optional[datetime] = None,
@@ -1814,12 +1876,13 @@ def record_signal_pushes(
         signal_id = str(item.get("id") or "").strip()
         if not signal_id:
             continue
-        row = session.get(SignalPush, signal_id)
+        row = session.get(SignalPush, {"target_id": target_id, "signal_id": signal_id})
         url_hash_value = str(item.get("url_hash") or "").strip()
         title = str(item.get("title") or "").strip()
         if row is None:
             session.add(
                 SignalPush(
+                    target_id=target_id,
                     signal_id=signal_id,
                     url_hash=url_hash_value,
                     title=title,
@@ -1838,14 +1901,152 @@ def record_signal_pushes(
     return recorded
 
 
-def pushed_signal_ids(session: Session) -> set:
+def pushed_signal_ids(session: Session, *, target_id: str = PUBLIC_TARGET) -> set:
     """Ids of every signal that was already pushed at least once.
 
     The suppression window is deliberately unbounded: a signal that has been
     pushed must never be pushed again, because the pool keeps it visible for
     days while the reader has already seen it.
     """
-    return set(session.scalars(select(SignalPush.signal_id)))
+    return set(
+        session.scalars(
+            select(SignalPush.signal_id).where(SignalPush.target_id == target_id)
+        )
+    )
+
+
+def get_user_delivery(session: Session, user_id: str) -> Optional[UserDelivery]:
+    return session.get(UserDelivery, user_id)
+
+
+def list_user_deliveries(session: Session) -> List[UserDelivery]:
+    return list(session.scalars(select(UserDelivery).order_by(UserDelivery.user_id)))
+
+
+def create_user_api_key(
+    session: Session,
+    user_id: str,
+    name: str,
+    secret: str,
+) -> UserApiKey:
+    """Store one API key for a user.
+
+    Only the hash of the secret is written; the caller shows the secret to the
+    user once and does not keep a copy.
+    """
+    from src.api_keys import display_prefix, display_suffix, hash_api_key
+
+    now = utcnow()
+    row = UserApiKey(
+        id=new_id(),
+        user_id=user_id,
+        name=str(name or "").strip(),
+        key_prefix=display_prefix(secret),
+        key_suffix=display_suffix(secret),
+        key_hash=hash_api_key(secret),
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(row)
+    return row
+
+
+def list_user_api_keys(session: Session, user_id: str) -> List[UserApiKey]:
+    """A user's keys, newest first."""
+    return list(
+        session.scalars(
+            select(UserApiKey)
+            .where(UserApiKey.user_id == user_id)
+            .order_by(UserApiKey.created_at.desc())
+        )
+    )
+
+
+def get_user_api_key(session: Session, key_id: str) -> Optional[UserApiKey]:
+    return session.get(UserApiKey, str(key_id or ""))
+
+
+def rename_user_api_key(session: Session, key_id: str, name: str) -> Optional[UserApiKey]:
+    """Rename a key. The secret itself never changes."""
+    row = get_user_api_key(session, key_id)
+    if row is None:
+        return None
+    row.name = str(name or "").strip()
+    row.updated_at = utcnow()
+    return row
+
+
+def delete_user_api_key(session: Session, key_id: str) -> bool:
+    """Delete a key. Returns whether a row was removed."""
+    row = get_user_api_key(session, key_id)
+    if row is None:
+        return False
+    session.delete(row)
+    return True
+
+
+def find_user_api_key(session: Session, secret: str) -> Optional[UserApiKey]:
+    """The key a secret belongs to, or ``None``.
+
+    The lookup is a single indexed read on the hash; the secret itself never
+    reaches the database.
+    """
+    from src.api_keys import hash_api_key
+
+    text = str(secret or "").strip()
+    if not text:
+        return None
+    return session.scalar(
+        select(UserApiKey).where(UserApiKey.key_hash == hash_api_key(text))
+    )
+
+
+def touch_user_api_key(session: Session, row: UserApiKey) -> None:
+    """Record that a key was just used."""
+    row.last_used_at = utcnow()
+
+
+def upsert_user_delivery(
+    session: Session,
+    user_id: str,
+    *,
+    webhook_url: Optional[str] = None,
+    enabled: Optional[bool] = None,
+    realtime_enabled: Optional[bool] = None,
+    schedule_enabled: Optional[bool] = None,
+    timezone_name: Optional[str] = None,
+    schedules: Optional[Sequence[Dict]] = None,
+    push_limits: Optional[Dict] = None,
+    last_scheduled_at: Optional[datetime] = None,
+) -> UserDelivery:
+    """Create or update one user's delivery row.
+
+    Only the fields present in the call are written, so a settings page can
+    save the webhook without resetting the schedule and vice versa.
+    """
+    now = datetime.now(timezone.utc)
+    row = session.get(UserDelivery, user_id)
+    if row is None:
+        row = UserDelivery(user_id=user_id, created_at=now, updated_at=now)
+        session.add(row)
+    if webhook_url is not None:
+        row.webhook_url = webhook_url
+    if enabled is not None:
+        row.enabled = enabled
+    if realtime_enabled is not None:
+        row.realtime_enabled = realtime_enabled
+    if schedule_enabled is not None:
+        row.schedule_enabled = schedule_enabled
+    if timezone_name is not None:
+        row.timezone = timezone_name
+    if schedules is not None:
+        row.schedules = [dict(item) for item in schedules]
+    if push_limits is not None:
+        row.push_limits = dict(push_limits)
+    if last_scheduled_at is not None:
+        row.last_scheduled_at = last_scheduled_at
+    row.updated_at = now
+    return row
 
 
 def get_setting(session: Session, key: str, default: str = "") -> str:

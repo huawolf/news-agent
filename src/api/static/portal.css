@@ -242,6 +242,34 @@ h1 {
   text-align: left;
 }
 
+.account-settings-link {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  color: var(--text-muted);
+  text-decoration: none;
+}
+
+.account-settings-link:hover {
+  border-color: var(--accent);
+  color: var(--text-main);
+}
+
+.account-settings-link svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .account-detail {
   display: flex;
   justify-content: space-between;

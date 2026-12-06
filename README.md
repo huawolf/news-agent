@@ -50,6 +50,8 @@ iwr -useb https://raw.githubusercontent.com/huawolf/news-agent/main/scripts/inst
 
 From a clone, run `./scripts/install.sh` or `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1`. The installer creates missing `config.json` and `.env` files from the examples, installs locked dependencies, registers a per-user service, and waits for the default local slaver health check at <http://127.0.0.1:12301/api/status>.
 
+The installer upgrades the database before the service is registered, so the same command works on a new machine and on an existing one. To upgrade a database without reinstalling the service, run `uv run python -m src.main migrate`; it applies the pending migrations, creates the backend indexes, imports the defaults and prints the applied revision. The DSN comes from `NEWS_AGENT_DATABASE_URL` or `database.url`, so PostgreSQL and SQLite are upgraded by the same command.
+
 Review both files before the first fetch. The default configuration is a connected slaver with SQLite: it pulls the shared pool from `https://vaneworker.com/news`, reports local-only signals back to it, and requires a manai-pic login before scheduled collection starts. It does not require PostgreSQL. It still needs network access to its enabled sources and an LLM endpoint for scoring; delivery credentials are needed only for enabled push targets, and BrowserWorker is needed only for Feed-page collection.
 
 ## Configure
@@ -82,7 +84,7 @@ Start from [config.json.example](config.json.example) and [.env.example](.env.ex
 | `RSSHUB_BASE` | Override the RSSHub base URL for RSSHub-backed sources. |
 | `BrowserWorker_PORT` / `BrowserWorker_LOCK_FILE` | Point Feed-page collection at an existing BrowserWorker daemon. |
 
-Model keys, Feishu/Discord webhook URLs, bot tokens, `GITHUB_TOKEN`, `JINA_API_KEY`, and `REPORTER_KEY` are documented in [.env.example](.env.example). Never commit the active `.env`.
+Model keys, Feishu/Discord webhook URLs, bot tokens, `GITHUB_TOKEN`, and `JINA_API_KEY` are documented in [.env.example](.env.example). Never commit the active `.env`. Users create their own upload API keys in the settings page. The creating browser keeps a copy for the copy button and can reuse it after a reload; master stores only a SHA-256 hash.
 
 ### Master identity
 
@@ -107,6 +109,14 @@ Manage the per-user service with:
 ```bash
 uv run news-agent service status
 uv run news-agent service restart
+```
+
+On Linux, especially a long-running EC2 instance, enable lingering so the
+per-user service survives logout and starts after reboot without an interactive
+login:
+
+```bash
+sudo loginctl enable-linger "$USER"
 ```
 
 Uninstall the service without removing its data with `scripts/uninstall.sh` or `scripts/uninstall.ps1`.

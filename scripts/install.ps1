@@ -75,6 +75,10 @@ Write-Host "Syncing locked runtime dependencies..."
 & $Uv sync --locked --no-dev
 Assert-NativeSuccess "uv sync"
 
+Write-Host "Upgrading the database schema and importing defaults..."
+& $Uv run --no-sync python -m src.main migrate
+Assert-NativeSuccess "database upgrade"
+
 Write-Host "Installing the current-user startup task..."
 & $Uv run --no-sync python -m src.main service install
 Assert-NativeSuccess "service install"
@@ -86,7 +90,7 @@ Assert-NativeSuccess "service restart"
 Write-Host "Checking local service health..."
 for ($attempt = 1; $attempt -le 30; $attempt++) {
     try {
-        $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:12301/api/status" -TimeoutSec 2
+        $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:12301/" -TimeoutSec 2
         if ($response.StatusCode -eq 200) {
             Write-Host "News Agent is ready at http://127.0.0.1:12301"
             exit 0
