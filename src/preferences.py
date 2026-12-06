@@ -1,8 +1,9 @@
 """Per-user display preference contracts.
 
-The browser keeps the same two preference blocks in ``localStorage``.  Signed-in
-users mirror them to ``user_preference`` so a different browser can restore the
-configuration without turning browser storage into the source of truth.
+The browser keeps the display settings in ``localStorage``. Signed-in users
+also mirror language and those settings to ``user_preference`` so a different
+browser can restore the configuration without turning browser storage into the
+source of truth.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from typing import Dict
 
 
 VALID_DIRECTIONS = ("bullish", "bearish", "neutral")
+VALID_PREFERENCE_LANGUAGES = ("zh", "en")
 DEFAULT_SIGNAL_DIRECTIONS = ["bullish", "bearish"]
 DEFAULT_MIN_SCORE = 80
 
@@ -60,11 +62,30 @@ def clean_signal_settings(value: object) -> Dict:
         return default_signal_settings()
 
 
+def normalize_user_language(value: object) -> str:
+    """Validate a user's output language, independent of the UI copy."""
+    language = str(value or "").strip().lower()
+    if language not in VALID_PREFERENCE_LANGUAGES:
+        raise ValueError("language must be zh or en")
+    return language
+
+
+def clean_user_language(value: object) -> str:
+    """Read a stored language, treating legacy empty values as unset."""
+    try:
+        return normalize_user_language(value)
+    except ValueError:
+        return ""
+
+
 __all__ = [
     "DEFAULT_MIN_SCORE",
     "DEFAULT_SIGNAL_DIRECTIONS",
     "VALID_DIRECTIONS",
+    "VALID_PREFERENCE_LANGUAGES",
+    "clean_user_language",
     "clean_signal_settings",
     "default_signal_settings",
+    "normalize_user_language",
     "normalize_signal_settings",
 ]

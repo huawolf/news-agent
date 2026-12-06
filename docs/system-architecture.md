@@ -31,6 +31,7 @@ Section numbers are preserved from the original architecture contract so existin
 - **Investment signals:** every signal can carry sectors, related assets, and a bullish/bearish/neutral direction in addition to relevance scores.
 - **Public portal:** one page provides two top-level channels, Investment Signals and Yield. Investment Signals contains Hot, Following, and GitHub Trending views with sector, region, direction, score, and text filters; the API also supports `group=all`. Yield renders a separate opportunity table.
 - **Administration:** the master exposes a backoffice shell and admin-protected APIs. The web console currently manages LLM, RSS sources, watchlists, preferences, delivery, and scheduling. Sectors, users, deduplication records, energy, and sync state are available through backend APIs but are not yet rendered as dedicated pages.
+- **Multi-user delivery:** collection is shared, delivery is personalized. Each user has their own Feishu webhook, their own followed assets, their own push schedule and their own realtime/scheduled switches, all edited on a user settings page. The instance's own Telegram and Feishu channels keep their shared behaviour and are configured in the backoffice through realtime and scheduled switches. The backoffice derives each channel's internal `enabled` flag from those switches.
 - **Cross-platform operation:** installers and service lifecycle helpers exist for macOS, Windows, and Linux. Native installation and recovery still require per-platform acceptance testing.
 - **Shared data model:** both modes use the same SQLAlchemy 2.0 models. The master requires the configured PostgreSQL DSN; a slaver defaults to a local SQLite file.
 
@@ -51,12 +52,13 @@ Section numbers are preserved from the original architecture contract so existin
 
 - The portal toolbar provides sector selection, full-text search, search, and refresh. Direction, minimum score, and region are edited in a display-settings dialog; asset class is not a filter. Sector and region display names are localized through shared portal resources, while API and database values remain the canonical `sector.name` and region codes. Master and slaver use the same mapping.
 - An empty watchlist must make `group=watchlist` return an empty result, never the full pool. The Following view shows every watched asset with its seven-day hit count, for example `NVDA(3)`, above the list. Counts and rows share the current sector, region, direction, minimum-score, and search filters. Clicking an asset applies an exact `asset` filter; clicking again or clearing the filter restores all followed signals.
+- The Following view is personalized: a signed-in user sees the assets they curated, and a user without a personal list, or an anonymous visitor, sees the shared `public` list. The backoffice link is shown only to an administrator; every other user gets a gear button in the account menu that opens their own settings page.
 - Anonymous feed and list APIs serve at most the latest seven days and do not accept a time-window argument; reporter history is the documented exception below. Signal lists support `group=all|hot|watchlist`, `sector`, `regions` as a comma-separated subset of `GLOBAL/CN/JP/EU`, `q`, `direction`, `min_score` applied as a strict comparison to `final_score`, exact `asset`, `locale`, and pagination.
 - The Following asset summary is `GET /api/server/watchlist-assets`. It accepts the same filters and returns `asset`, `asset_class`, and `count_7d` for every watched asset, including zero-count rows. Counts are aggregated in application code from one signal query, not one query per asset. Summary responses are cached in-process for five minutes per owner, watchlist asset/class fingerprint, and full filter set. Watchlist edits invalidate the key immediately; newly arriving signals may take up to five minutes to enter the counts.
 - A non-empty region filter keeps matching region-bearing signals plus every region-agnostic signal (`region IS NULL`). Search covers localized title, summary, and keywords plus source-language content and assets. Sectors and regions are not text-search fields. Search ranks exact asset matches first, title or keyword matches second, and other text matches third; ties preserve batch, score, and recency order.
 - Signal lists default to `batch_id DESC, final_score DESC, first_seen_at DESC, id DESC`. With a search term, relevance tiers are applied first and the same ordering is used inside each tier.
 - The portal default request uses `min_score=80` and `direction=bullish,bearish`; the threshold is strictly greater than 80 and neutral signals are not shown initially. The API itself does not force these defaults.
-- Display settings are mirrored to browser `localStorage`. For a signed-in manai-pic user, direction, minimum score, and region are also stored in `user_preference`; anonymous use and failed preference requests keep the browser copy only.
+- Display settings are mirrored to browser `localStorage`. For a signed-in manai-pic user, language, direction, minimum score, and region are also stored in `user_preference`; anonymous use and failed preference requests keep the browser copy only. A user's personal Feishu digest uses the saved language, while shared instance channels continue to use the instance output language.
 - Every signal card shows the reporter. Manually reported signals show a clickable `@display_name`; locally collected signals show a non-clickable System label. The reporter route uses `#reporter=<user_id>`, survives refresh, and supports browser back and forward navigation.
 - Reporter profiles expose `display_name`, scored and displayable counts, high-score counts, overall and last-10 high-score rates, and complete public history. The history does not use the portal's seven-day window but still returns only signals with `score >= 60`.
 - A visible signal requires `score >= 60`. Rows below 60, plus aggregate, low-content, and low-value items, remain in `signal` as hidden rows for audit and reporter-rate denominators, but never appear in reader-facing queries. URL deduplication still considers hidden rows.
@@ -178,11 +180,13 @@ Rules:
 ### 4.1 Master
 
 - Portal pages and `/api/server/*` are anonymous and render only public data.
-- `/api/sync/*`, `/api/mcp`, `/api/me*`, `/api/console/*`, `/api/sources*`, and `/api/backoffice/*` verify `Authorization: Bearer <manai-pic JWT>` through `GET {auth.main_url}/api/v1/user/me`.
+- `/api/sync/*`, `/api/me*`, `/api/console/*`, `/api/sources*`, and `/api/backoffice/*` verify `Authorization: Bearer <manai-pic JWT>` through `GET {auth.main_url}/api/v1/user/me`. `/api/mcp` accepts the same JWT or a user upload API key as its Bearer credential.
 - `/backoffice` is a public HTML shell. Its JavaScript calls `/api/me` and reveals the console only when the verified admin allowlist matches.
 - Admin APIs do not trust a locally stored role. A verified phone or email must match `NEWS_AGENT_ADMINS` or the legacy `NEWS_AGENT_ADMIN_EMAIL`.
 - MCP validates the token during the handshake before dispatching a tool. Missing or invalid credentials fail with HTTP 401 and a JSON body, not a default identity.
-- The yield snapshot path is separate. It uses a shared `REPORTER_KEY` and does not create or grant a user identity.
+- MCP signal uploads receive the latest server batch id, with a new id generated for the first upload into an empty database.
+- MCP and master-local collection share one localization path: detect the source locale, translate into both supported locales, and generate keywords for both. The main signal row stores the configured locale and `signal_translation` stores the complementary locale.
+- The yield snapshot path is separate from signal processing. Uploads use the caller's manai-pic JWT or user API key, and the snapshot records the authenticated user id.
 
 ### 4.2 Slaver
 
@@ -202,7 +206,7 @@ The local token endpoint also accepts a manually supplied token for recovery.
 - Identity used for pull and report accounting comes only from a validated JWT, never from the request body.
 - Missing or rejected JWTs fail closed. There is no default identity.
 - Anonymous reporter responses never include email, phone, or other account identifiers.
-- Yield uploads require constant-time comparison of `REPORTER_KEY`.
+- Yield uploads require an authenticated user identity, obtained from a manai-pic JWT or a user API key.
 - Sync and MCP report endpoints currently have no application-level rate limiting.
 
 ### 4.4 Energy ledger

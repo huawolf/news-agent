@@ -45,7 +45,7 @@ def _resolve_url() -> str:
 
 def run_migrations_offline() -> None:
     url = _resolve_url()
-    schema = get_schema()
+    schema = config.attributes.get("schema") or get_schema()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -64,7 +64,7 @@ def run_migrations_online() -> None:
     section["sqlalchemy.url"] = url
 
     connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
-    schema = get_schema()
+    schema = config.attributes.get("schema") or get_schema()
 
     with connectable.connect() as connection:
         is_pg = connection.dialect.name == "postgresql"

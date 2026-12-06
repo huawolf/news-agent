@@ -22,7 +22,7 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from src.config import get_output_language, get_report_config, get_server_url
+from src.config import get_report_config, get_server_url
 
 logger = logging.getLogger(__name__)
 
@@ -31,15 +31,13 @@ logger = logging.getLogger(__name__)
 # rename at the report boundary, no third alias. URL is optional and blank for
 # URL-less signals. Only these fields are ever
 # built; ``score`` / ``sectors`` / ``origin`` / ``reported_by`` are master-side
-# values (§6.3) and never leave the slaver. The local ``keywords`` travel as
-# ``source_keywords`` because master keeps them as the source-locale
-# translation's keywords; its own keywords are produced by master rescoring.
+# values (§6.3) and never leave the slaver. Language and keywords are also
+# server-owned: master detects the source locale and generates both variants.
 
 MAX_TITLE_LEN = 512
 MAX_SUMMARY_LEN = 2048
 MAX_SOURCE_NAME_LEN = 128
 MAX_ASSETS = 5
-MAX_KEYWORDS = 10
 DIRECTIONS = ("bullish", "bearish", "neutral")
 
 
@@ -91,17 +89,20 @@ def truncate_utf8(value: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
 
 
-def _iso(value: Any) -> Optional[str]:
+def _timestamp(value: Any) -> Optional[int]:
     if value is None or value == "":
         return None
     if isinstance(value, datetime):
         dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        return dt.isoformat()
-    return str(value)
+        return int(dt.timestamp())
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def to_report_item(
-    raw: Any, content_max_bytes: int, source_language: str = ""
+    raw: Any, content_max_bytes: int
 ) -> Dict[str, Any]:
     """Map one local signal onto the contract shape (§6.3 字段名映射).
 
@@ -110,10 +111,7 @@ def to_report_item(
     dropped here so the master never sees it even though its own whitelist
     would also ignore it.
 
-    ``source_language`` is this instance's ``output_language``: master needs it
-    to know whether the reported title/summary already speak its main locale.
-    ``source_keywords`` travel with it because master stores them as the
-    source-locale translation's keywords rather than re-deriving them.
+    The master detects the source language and creates both language variants.
     """
     def get(*names: str) -> Any:
         for name in names:
@@ -130,10 +128,8 @@ def to_report_item(
     content = get("content") or ""
     source_name = get("source_name", "source") or ""
 
-    batch_id = get("batch_id")
     item: Dict[str, Any] = {
         "url": str(url),
-        "batch_id": str(batch_id or ""),
         "title": str(get("title") or ""),
         "content": truncate_utf8(str(content), content_max_bytes),
         "source_name": str(source_name),
@@ -143,7 +139,7 @@ def to_report_item(
     if summary:
         item["summary"] = truncate_utf8(str(summary), MAX_SUMMARY_LEN)
 
-    published_at = _iso(get("published_at", "published"))
+    published_at = _timestamp(get("published_at", "published"))
     if published_at:
         item["published_at"] = published_at
 
@@ -159,18 +155,6 @@ def to_report_item(
     direction = get("direction")
     if direction in DIRECTIONS:
         item["direction"] = direction
-
-    locale = str(source_language or "").strip().lower()
-    if locale:
-        item["source_language"] = locale
-
-    keywords = get("keywords")
-    if isinstance(keywords, (list, tuple)):
-        normalized_keywords = [
-            str(word).strip()[:64] for word in keywords if str(word).strip()
-        ]
-        if normalized_keywords:
-            item["source_keywords"] = normalized_keywords[:MAX_KEYWORDS]
 
     return item
 
@@ -196,9 +180,6 @@ class MasterMCPClient:
         report = get_report_config(config)
         self.batch_size = report["batch_size"]
         self.content_max_bytes = report["content_max_bytes"]
-        # Reported verbatim so master knows whether the text it receives is
-        # already written in its main locale.
-        self.source_language = get_output_language(config)
         server_url = get_server_url(config)
         self.endpoint = f"{server_url}{report['path']}" if server_url else ""
         self._token = token
@@ -331,7 +312,7 @@ class MasterMCPClient:
             return _empty_report()
 
         items = [
-            to_report_item(signal, self.content_max_bytes, self.source_language)
+            to_report_item(signal, self.content_max_bytes)
             for signal in signals
         ]
 

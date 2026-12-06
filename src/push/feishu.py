@@ -14,12 +14,18 @@ class FeishuPlatform(PushPlatform):
     def __init__(self, config: Dict):
         super().__init__(config)
         self.api_key_name = config.get("apiKeyName", "FEISHU_WEBHOOK_URL")
-        self.webhook_url = os.environ.get(self.api_key_name, "")
+        # A per-user webhook is passed in directly; the shared channel keeps
+        # reading its address from the environment.
+        self.webhook_url = str(config.get("webhookUrl") or "").strip() or os.environ.get(
+            self.api_key_name, ""
+        )
 
     def validate_config(self, config: Dict) -> bool:
         """检查飞书配置是否有效"""
         if not config.get("enabled", False):
             return False
+        if str(config.get("webhookUrl") or "").strip():
+            return True
         api_key_name = config.get("apiKeyName", "FEISHU_WEBHOOK_URL")
         webhook = os.environ.get(api_key_name, "")
         return bool(webhook)
@@ -32,7 +38,7 @@ class FeishuPlatform(PushPlatform):
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
             for chunk in chunks:
                 payload = self._build_payload(chunk, title)
-                async with session.post(self.webhook_url, json=payload) as resp:
+                async with session.post(self.webhook_url, json=payload, allow_redirects=False) as resp:
                     if resp.status != 200:
                         text = await resp.text()
                         raise RuntimeError(f"飞书推送失败: {resp.status} - {text}")

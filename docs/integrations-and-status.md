@@ -32,6 +32,11 @@
 | BM25 | Application implementation shared by both modes | Avoids incompatible `ts_rank_cd` and FTS5 scores and extra database extensions. |
 | Title weighting | Separate title and content search columns | Title relevance is higher; default weight is 3.0. |
 | Fetch cadence | Existing APScheduler, default 60 minutes | No new scheduler; signal freshness is measured in hours. |
+| Push cadence | One delivery queue drained by one worker | Every target is sent one after another; a slow webhook never overlaps another message. |
+| Per-user schedule | One per-minute scan instead of one cron job per user | Users sit on different timezones; a scan is simpler than a scheduler entry per person. |
+| Push history | `signal_push` and `github_push` keyed by `target_id` | Two channels must not suppress each other's signals. |
+| User defaults | The public schedule and limits are copied once, not linked | A user may diverge from the shared setup without a flag to maintain. |
+| User webhook | Stored as given, no encryption | It is the user's own secret and the user manages it. |
 | Pull/report timing | Same fetch cycle: pull, collect, report | Prevents reporting signals already in the master pool. |
 | Incremental pull | `sync_state.last_pulled_at` plus 24-hour cap | Avoids missing late-collected items and avoids scanning the whole pool after long offline periods. |
 | Cursor advance | Only after all pages succeed | A partial failure retries the same segment without leaving a hole. |
@@ -41,7 +46,7 @@
 | Report transport | MCP Streamable HTTP in the existing FastAPI app | Machine-to-machine schema and capability discovery with standard Bearer auth. |
 | MCP session | Long-lived client context across fetch cycles | Avoids paying handshake cost per batch. |
 | MCP mount | `/api` mount with `/mcp` sub-path; session manager in parent lifespan | Avoids 307 redirects and the missing-lifespan failure. |
-| MCP auth | ASGI wrapper, handshake validation, no SDK OAuth verifier | Only manai-pic JWT verification is needed; fail-closed HTTP 401 is clearer than a JSON-RPC error. |
+| MCP auth | ASGI wrapper, handshake validation, no SDK OAuth verifier | A user API key or verified manai-pic JWT identifies the caller; invalid credentials return HTTP 401. |
 | MCP body limits | 4 MiB SDK limit; 8 KB per-content truncation on slaver | Item count alone is not enough; transport exceptions cannot be classified as business rejections. |
 | Report field policy | Read-only whitelist; unknown fields ignored | One dirty item cannot fail the entire batch; server-derived fields cannot be forged. |
 | Visibility | `score >= 60` visible; lower and flagged rows hidden | One table, one lifecycle, partial indexes keep public queries fast. |
@@ -72,6 +77,7 @@ This section is a static repository audit, not a claim that every online environ
 Implemented:
 
 - `master` and `slaver` modes, Alembic schema migrations, startup bootstrap, idempotent seed import, shared SQLAlchemy models, and PostgreSQL/SQLite backend selection. Master requires a DSN; slaver defaults to SQLite.
+- One-command schema upgrade for both backends: `python -m src.main migrate` upgrades to head, creates the backend indexes and imports the seed. The installers run it before the service is registered, the reported revision comes from the instance's own schema, and a failure prints a redacted diagnostic instead of a traceback.
 - Anonymous portal, JWT-protected master APIs, loopback-only slaver console, time-window sync, MCP Streamable HTTP reporting, UTC storage, and browser-local time display.
 - RSS, Feed-page, and built-in adapter collection through the existing fetch scheduler. Local collection pre-deduplicates before scoring and rechecks before persistence. MCP reporting translates when needed, deduplicates, scores, and rechecks.
 - RSS conditional requests, Feed-page cursors, application-level BM25, and database-specific candidate recall.
@@ -79,7 +85,11 @@ Implemented:
 - Reporter aliases, public profiles, overall and last-10 high-score rates, complete public history, the `score >= 60` visibility floor, hidden rows, and a per-reporter daily scoring quota.
 - Separate yield intake and a read-only portal channel. Yield rows never mix with signals.
 - Responsive portal and console layouts: single-column signal cards on phones, card-style yield rows, wrapping source links, stacked console forms, and viewport-safe reporter/settings overlays.
-- Portal language bridging with same-origin manai-pic, `?lng=zh|en`, report profiles, watchlist counts, and the favicon served from `static/favicon.svg`.
+- Portal language bridging with same-origin manai-pic, `?lng=zh|en`, server-side per-user language persistence, localized personal pushes, report profiles, watchlist counts, and the favicon served from `static/favicon.svg`.
+- Multi-user delivery on master: a user settings page with the public display name, a personal Feishu webhook, a personal watchlist, and personal realtime/scheduled switches, schedule and limits. The portal's Following tab and the account menu are personalized, and the backoffice link is shown only to an administrator.
+- Per-user upload API keys: a user creates, renames, copies and deletes keys in the settings page. The creating browser stores the secret locally for later copying, while master stores only a SHA-256 hash. A key authenticates that user's MCP uploads exactly like their manai-pic JWT. The shared `REPORTER_KEY` is removed; every upload belongs to a named user.
+- MCP signal uploads join the latest server batch. The server creates a batch id when the first upload arrives in an empty database and ignores client-supplied batch ids.
+- MCP uploads use a Unix timestamp for `published_at` and do not send language or keyword fields. Master detects the source locale and creates both Chinese and English variants, including keywords for both languages. The same localization path is used for master-collected signals.
 
 Known limitations:
 

@@ -46,18 +46,24 @@ PLACEHOLDER_OWNER = "pending"
 SLAVER_WATCHLIST_OWNER = "user:0"
 
 
-def alembic_config(database_url: str) -> AlembicConfig:
+def alembic_config(database_url: str, schema: str = "") -> AlembicConfig:
     cfg = AlembicConfig(str(PROJECT_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
     cfg.set_main_option("sqlalchemy.url", database_url)
     cfg.attributes["configure_logger"] = False
+    if schema:
+        # The Alembic environment reads the schema from here instead of from
+        # the default config file, so a deployment that runs with a custom
+        # config path or a custom schema still stamps and creates its tables
+        # in the same place.
+        cfg.attributes["schema"] = schema
     return cfg
 
 
-def run_migrations(database_url: str) -> None:
+def run_migrations(database_url: str, schema: str = "") -> None:
     """Schema is owned by Alembic; ``env.py`` creates the PG schema and enables
     SQLite batch rendering, so this works for both backends unchanged."""
-    command.upgrade(alembic_config(database_url), "head")
+    command.upgrade(alembic_config(database_url, schema), "head")
 
 
 def resolve_owner(session, config: Dict) -> str:
@@ -84,7 +90,7 @@ def bootstrap(config: Dict) -> Dict:
     database_url = get_database_url(config)
     schema = get_schema(config)
 
-    run_migrations(database_url)
+    run_migrations(database_url, schema)
 
     engine = get_engine(database_url, schema)
     create_backend_indexes(engine)
@@ -110,3 +116,20 @@ def bootstrap(config: Dict) -> Dict:
 
 def bootstrap_from_path(config_path: str | None = None) -> Dict:
     return bootstrap(load_config(config_path))
+
+
+def current_revision(engine) -> str:
+    """The Alembic revision the database is stamped at.
+
+    The engine pins the search path, so the unqualified version table is the
+    one that belongs to this instance's schema. An empty string means the
+    database carries no migration history yet.
+    """
+    from sqlalchemy import text
+
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT version_num FROM alembic_version")).first()
+    except Exception:  # noqa: BLE001 - an unstamped database is not an error
+        return ""
+    return str(row[0]) if row else ""

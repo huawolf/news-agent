@@ -15,18 +15,36 @@ The anonymous read-only portal is served at `/news/`.
 - Secondary filter tabs are underline tabs below the top-level channel. Hot shows All plus enabled sectors. Following shows All plus watched assets with seven-day counts. GitHub hides both groups. Mobile tab rows scroll horizontally without wrapping.
 - Narrow screens keep the portal readable without horizontal clipping: signal cards collapse to one column below 480px, long titles and source links wrap, and assets/sector pills wrap instead of forcing the score column wider. Yield rows render as labeled cards below 760px instead of a 920px-wide table.
 - Changing a secondary filter or an in-group condition keeps the previous cards visible with a translucent refreshing state until the new result arrives, preventing layout collapse. The root reserves scrollbar space to avoid horizontal shift.
-- Full-text search follows the current UI locale. The portal language switch supports `zh` and `en`; requests send the selected `locale`, and untranslated rows fall back to the main language. Language is mirrored to `localStorage['news-agent-language']` and same-origin manai-pic `localStorage.language` (`en` to `en-US`, `zh` to `zh-CN`). `?lng=zh|en` is kept in the URL for sharing and deep links.
+- Full-text search follows the current UI locale. The portal language switch supports `zh` and `en`; requests send the selected `locale`, and untranslated rows fall back to the main language. Language is mirrored to `localStorage['news-agent-language']` and same-origin manai-pic `localStorage.language` (`en` to `en-US`, `zh` to `zh-CN`). A signed-in user's selection is also saved to `user_preference.language`, and later personal Feishu pushes use it. `?lng=zh|en` is kept in the URL for sharing and deep links.
 - All, Hot, and Following group and format dates by `first_seen_at` in the browser time zone. Group headings show month/day, relative day, and weekday. Signal time uses `Date.toLocaleString()`.
 - Anonymous signals load at most seven days and paginate automatically with `IntersectionObserver` near the list end. There is no Load more button. Signal detail also respects the seven-day window.
 - A card header is time, asset name, direction, and reporter, with no source. Manual reports show a clickable `@display_name`; system collection shows a non-clickable System label. Asset names are buttons that fill the search box and search that asset. Clearing the search restores the unfiltered state.
 - Source links follow the title and render from `source_urls` as original-source links, potentially multiple. The footer shows a localized region badge only when `region` is set, followed by sector names. Assets are not repeated in the footer.
 - The reporter profile opens from `#reporter=<user_id>` and provides refresh-safe navigation. It shows scored total, displayable total, high-score count, overall rate, last-10 rate, and complete public history.
 
-### 11.2 Master backoffice
+The portal is personalized for a signed-in user. The request carries the same-origin manai-pic token, and the Following tab then shows the assets that user curated; an anonymous visitor, or a user without a personal list, sees the shared `public` list. The backoffice link is shown only to an administrator; every other user sees a gear button in the account menu instead.
+
+### 11.2 User settings
+
+`/settings` is the signed-in user's own page. It is a public HTML shell: the page loads without a token, but every value it shows comes from an endpoint that requires the caller's JWT, so an anonymous visitor sees only the sign-in hint.
+
+The page reuses the console's form components and has five sections.
+
+- **Profile** — the public display name. It writes `user_profile.display_name`, the same field the reporter profile shows, so a user has one public name across the portal and the pushes.
+- **Feishu push** — the user's own Feishu group-bot webhook, stored as given in `user_delivery.webhook_url`, plus realtime and scheduled switches. The webhook address is only validated, never echoed back masked: it is the user's own secret. Digest text follows `user_preference.language`.
+- **Scheduled push** — the user's timezone, the weekday/time plans and the section caps. The plan rows are the same weekday + `HH:MM` shape the console edits; they are stored on the user's own row.
+- **Followed assets** — the user's personal watchlist, edited with the same paste-to-recognise flow as the console. While asset recognition is running, the Add button is disabled and shows a spinner until the request succeeds or fails.
+- **API keys** — the credentials that authenticate the user's own uploads. A user creates a named key, sees it as the first six characters, `...`, and the last six characters, and can copy it from the copy button beside the masked value. The creation response is kept in that browser's local storage so the same browser can copy it after a reload. The list shows its creation time in UTC down to the second and does not show the last-used summary. The server stores only a hash, so clearing browser storage or using another browser loses the recoverable copy. Keys created before local copy storage was introduced must be deleted and recreated. A key belongs to one user: an upload made with it is attributed to that user, exactly like an upload made with their JWT.
+
+An empty personal list means the shared `public` list applies. The schedule and the limits start as a copy of the public delivery config, taken once when the user's row is created; later changes to the public config do not reach the user.
+
+### 11.3 Master backoffice
 
 `/backoffice` is a public HTML shell. Its frontend reads the same-origin manai-pic token, calls `/api/me` with Bearer auth, and reveals the console only when `is_admin = true`. Otherwise it shows a login prompt and a login link. There is no JWT paste box on master; that recovery path exists only on slaver through `/api/auth/token`.
 
 The console has Settings and Sources tabs. Settings contains LLM, ranking preferences, watchlist, fetch/push, Feishu, and Telegram. Sources contains separate RSS and Feed lists. RSS supports create, read, update, delete, search, and manual fetch. Feed rows show fixed page URLs and explain that only slavers collect them after RSS through the local BrowserWorker daemon. Feed rows cannot be created, edited, or deleted in the backoffice.
+
+The console's watchlist is the instance-wide one: the shared `public` list on master, the instance list on slaver. A user's personal list belongs to the user's settings page. The Feishu and Telegram panels each carry only a realtime switch and a scheduled switch, so the administrator decides which shared channels react to a new signal and which ones wait for the scheduled digest. Saving either channel derives its internal `enabled` flag from those two switches, preserving the API and delivery pipeline while removing the separate UI gate.
 
 The console router is shared with slaver through `src/api/console.py::build_console_router(guard)`. Master injects admin identity; slaver injects the loopback guard. Master rows use `owner = public`; slaver rows use `user:<id>` or the temporary placeholder.
 
@@ -40,13 +58,13 @@ The fetch/push panel edits fetch interval in minutes (1-1440), IANA timezone, an
 
 Sector management, users, dedup records, energy, and sync-state panels are not currently rendered in the web UI; their `/api/backoffice/*` APIs remain available.
 
-### 11.3 Slaver portal and console
+### 11.4 Slaver portal and console
 
 Slaver reuses the master portal markup and visual style against its local database. It reads up to seven days of signals, enabled sectors, the GitHub cache, and any local yield snapshot. Anonymous browsing does not require login.
 
 Following and the local console use the instance watchlist (`owner = user:0`), independent of manai-pic login state. Startup folds legacy watchlist owners into this single list. The shared header always shows the public Telegram join link, the local backoffice link, and a login or registration entry using the local one-time-state callback. After verification, the account menu shows the verified account name, manai-pic account energy, membership, invite link, and logout.
 
-Portal display settings always mirror to browser localStorage. A signed-in user also syncs direction, minimum score, and region through local `/api/me/preferences` into `user_preference`. Anonymous use keeps local storage only.
+Portal display settings always mirror to browser localStorage. A signed-in user also syncs language, direction, minimum score, and region through local `/api/me/preferences` into `user_preference`. Anonymous use keeps local storage only.
 
 The local console reuses shared markup and the same console endpoints. It does not require login but rejects non-loopback clients and forwarded headers. It supports LLM settings and API key input, watchlist and RSS CRUD, Feishu and Telegram settings and tests, Telegram QR binding, fetch interval, push timezone and schedules, push limits, and natural-language scoring preferences. Feed sources are read-only.
 

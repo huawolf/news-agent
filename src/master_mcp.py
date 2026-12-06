@@ -23,7 +23,6 @@ exposes it. Nothing reads a user id from the request body.
 """
 from __future__ import annotations
 
-import hmac
 import logging
 import math
 import uuid
@@ -36,14 +35,15 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.context import RequestContext
 from mcp.shared.exceptions import McpError
 from mcp.types import INVALID_REQUEST, CallToolRequest, ErrorData
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
 from src.auth import AuthError, Identity, extract_bearer, project, verify_token
+from src.api_keys import looks_like_api_key
 from src.config import (
-    VALID_LOCALES,
     get_mcp_config,
     get_output_language,
     get_report_config,
@@ -53,31 +53,37 @@ from src.db.repositories import (
     ENERGY_REPORT_NEW,
     enabled_sector_specs,
     energy_balance,
+    find_user_api_key,
     insert_signal,
     record_energy,
     recent_titles_for_dedup,
     reserve_scoring_slots,
     scoring_usage,
+    touch_user_api_key,
     replace_yield_pools as replace_yield_pool_rows,
 )
 from src.db.session import refresh_sqlite_fts, session_scope
+from src.db.models import Signal
 from src.dedup.pipeline import apply as apply_dedup
 from src.dedup.pipeline import apply_url_duplicate
 from src.dedup.pipeline import prepare_candidate
 from src.dedup.urls import is_valid_url
 from src.llm import SCORED_FLAG, normalize_assets
-from src.markdown_utils import normalize_str_list
 from src.pipeline import classify_scored_entry, slaver_origin
 from src.quotas import quota_payload, quota_window
 from src.ranking import calculate_final_score
-from src.translation import queue_missing_translations, store_reported_translation, translate_items
+from src.translation import (
+    detect_content_locale,
+    queue_missing_translations,
+    store_reported_translation,
+    translate_items,
+)
 
 logger = logging.getLogger(__name__)
 
 # Where the ASGI wrapper leaves the verified identity. Tools read it from the
 # request scope, which is the same dict the wrapper wrote to.
 IDENTITY_SCOPE_KEY = "news_agent.identity"
-REPORTER_KEY_SCOPE_KEY = "news_agent.reporter_key"
 
 SERVER_NAME = "news-agent-master"
 
@@ -94,8 +100,6 @@ MAX_CONTENT_LEN = 8192
 MAX_SUMMARY_LEN = 2048
 MAX_SOURCE_NAME_LEN = 128
 MAX_ASSETS = 5
-MAX_KEYWORDS = 10
-MAX_KEYWORD_LEN = 64
 
 # Yield upload limits. The daily crawl emits tens of rows, so this is a guard
 # against a malformed client, not a throughput knob.
@@ -134,7 +138,6 @@ DIRECTIONS = ("bullish", "bearish", "neutral")
 # slaver sending extra fields still works.
 ITEM_FIELDS = (
     "url",
-    "batch_id",
     "title",
     "content",
     "summary",
@@ -142,8 +145,6 @@ ITEM_FIELDS = (
     "published_at",
     "assets",
     "direction",
-    "source_language",
-    "source_keywords",
 )
 
 
@@ -151,14 +152,18 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _parse_iso(value: Any) -> Optional[datetime]:
-    """Best-effort ISO 8601 parse; ``published_at`` is optional."""
+def _parse_timestamp(value: Any) -> Optional[datetime]:
+    """Parse a Unix timestamp in seconds; ``published_at`` is optional."""
     if isinstance(value, datetime):
         parsed = value
-    elif isinstance(value, str) and value.strip():
-        text = value.strip().replace("Z", "+00:00")
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
-            parsed = datetime.fromisoformat(text)
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    elif isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromtimestamp(float(value.strip()), tz=timezone.utc)
         except ValueError:
             return None
     else:
@@ -169,15 +174,23 @@ def _parse_iso(value: Any) -> Optional[datetime]:
 # --------------------------------------------------------------------------- auth
 
 
-def _matches_reporter_key(config: Dict, token: str) -> bool:
-    """Timing-safe comparison against the shared yield-ingestion key."""
-    expected = get_report_config(config)["reporter_key"]
-    if not expected or not token:
-        return False
-    try:
-        return hmac.compare_digest(str(token), expected)
-    except TypeError:  # non-ASCII input: still not a valid key
-        return False
+def _identity_from_api_key(token: str) -> Optional[Identity]:
+    """The identity behind a user API key, if the token is one.
+
+    A key is a local credential: the lookup is an indexed read on the stored
+    hash, so no request leaves the server. The identity carries the key
+    owner's user id and nothing else, so a key can upload on behalf of its
+    owner but grants no membership, no admin role and no profile update.
+    """
+    if not looks_like_api_key(token):
+        return None
+    with session_scope() as session:
+        row = find_user_api_key(session, token)
+        if row is None:
+            return None
+        touch_user_api_key(session, row)
+        session.commit()
+        return Identity(user_id=row.user_id)
 
 
 class JWTAuthASGI:
@@ -207,11 +220,11 @@ class JWTAuthASGI:
             for key, value in scope.get("headers") or []
         }
         token = extract_bearer(headers)
-        if _matches_reporter_key(self.config, token):
-            # The shared reporter key is only good for the yield-upload tool.
-            # No Identity is written, so report_signals/get_server_info still
-            # fail closed at the tool boundary.
-            scope[REPORTER_KEY_SCOPE_KEY] = True
+        api_key_identity = _identity_from_api_key(token)
+        if api_key_identity is not None:
+            # A user API key stands for its owner on the upload path, exactly
+            # like the owner's JWT, and grants nothing beyond it.
+            scope[IDENTITY_SCOPE_KEY] = api_key_identity
             await self.app(scope, receive, send)
             return
 
@@ -276,10 +289,6 @@ def validate_item(index: int, raw: Any) -> Dict:
         # reason is a stable contract string instead of a dedup side effect.
         return {"ok": False, "reject": _reject(index, url, "invalid_url")}
 
-    batch_id = str(item.get("batch_id") or "").strip()
-    if not batch_id or len(batch_id) > 64:
-        return {"ok": False, "reject": _reject(index, url, "invalid_field: batch_id")}
-
     title = str(item.get("title") or "").strip()
     if not title:
         return {"ok": False, "reject": _reject(index, url, "missing_required_field: title")}
@@ -310,7 +319,7 @@ def validate_item(index: int, raw: Any) -> Dict:
 
     published = None
     if item.get("published_at") is not None:
-        published = _parse_iso(item.get("published_at"))
+        published = _parse_timestamp(item.get("published_at"))
         if published is None:
             return {"ok": False, "reject": _reject(index, url, "invalid_field: published_at")}
 
@@ -326,25 +335,6 @@ def validate_item(index: int, raw: Any) -> Dict:
     if direction is not None and direction not in DIRECTIONS:
         direction = "neutral"
 
-    # ``source_language`` is the locale the reported title/summary/keywords are
-    # written in. It is optional: an older slaver that omits it is assumed to
-    # already speak the master's main locale, which is the pre-translation
-    # behaviour.
-    source_language = str(item.get("source_language") or "").strip().lower()
-    if source_language and source_language not in VALID_LOCALES:
-        return {
-            "ok": False,
-            "reject": _reject(index, url, "invalid_field: source_language"),
-        }
-
-    # ``source_keywords`` are the slaver's own dedup keywords in its own
-    # language. They never reach the main table — master rescoring produces the
-    # main-locale keywords — but they are the source-locale translation's
-    # keywords, so a report in another language keeps a real search surface
-    # instead of an empty list.
-    source_keywords = normalize_str_list(item.get("source_keywords"))[:MAX_KEYWORDS]
-    source_keywords = [word[:MAX_KEYWORD_LEN] for word in source_keywords]
-
     return {
         "ok": True,
         "entry": {
@@ -352,7 +342,6 @@ def validate_item(index: int, raw: Any) -> Dict:
             # and the mapping happens before the report leaves the slaver.
             "link": url or f"urn:news-agent:report:{index}:{uuid.uuid4().hex}",
             "url": url,
-            "batch_id": batch_id,
             "title": title,
             "content": content,
             "summary": summary,
@@ -360,8 +349,6 @@ def validate_item(index: int, raw: Any) -> Dict:
             "published": published,
             "assets": normalize_assets(assets_raw or []),
             "direction": direction or "neutral",
-            "source_language": source_language,
-            "source_keywords": source_keywords,
         },
     }
 
@@ -499,25 +486,17 @@ def validate_yield_item(index: int, raw: Any) -> Dict:
 
 
 async def upsert_yield_pools(
-    items: list[dict], reporter_key: str, ctx: Context, config: Dict
+    items: list[dict], ctx: Context, config: Dict
 ) -> dict[str, Any]:
     """Validate and atomically replace the full yield snapshot.
 
-    ``reporter_key`` is a shared ingestion credential, not a user identity.
-    The whole batch is validated before anything is deleted: one malformed
-    item rejects the report and leaves the previous snapshot untouched. An
-    empty list is a valid snapshot and clears the table.
+    The caller is authenticated like every other upload: with a manai-pic JWT
+    or with one of its user API keys. The snapshot is attributed to that
+    user. The whole batch is validated before anything is deleted: one
+    malformed item rejects the report and leaves the previous snapshot
+    untouched. An empty list is a valid snapshot and clears the table.
     """
-    del ctx  # the tool is authenticated by reporter_key, not a JWT identity
-    expected = get_report_config(config)["reporter_key"]
-    if not expected:
-        raise ValueError("REPORTER_KEY is not configured on master")
-    try:
-        key_ok = hmac.compare_digest(str(reporter_key or ""), expected)
-    except TypeError:
-        key_ok = False
-    if not key_ok:
-        raise ValueError("invalid reporter_key")
+    identity = identity_from_context(ctx)
 
     if not isinstance(items, list):
         raise ValueError("items must be a list")
@@ -554,12 +533,12 @@ async def upsert_yield_pools(
         deleted, inserted = replace_yield_pool_rows(
             session,
             accepted,
-            reporter=expected,
+            reporter=identity.user_id,
         )
 
     logger.info(
-        "yield snapshot replaced reporter_key=%s received=%d deleted=%d inserted=%d",
-        "***",
+        "yield snapshot replaced reporter=%s received=%d deleted=%d inserted=%d",
+        identity.user_id,
         len(items),
         deleted,
         inserted,
@@ -631,43 +610,50 @@ async def translate_reported(
     source-locale translation, so translating it again would be wasted work.
     """
     main_locale = get_output_language(config)
-    positions = [
-        index
-        for index, entry in enumerate(entries)
-        if entry.get("source_language") not in ("", main_locale)
-    ]
-    if not positions:
-        return {}
+    other_locale = "en" if main_locale == "zh" else "zh"
+    positions = list(range(len(entries)))
 
     batch_size = max(1, int(get_translation_config(config)["batch_size"]))
     translated: Dict[int, Dict] = {}
-    for start in range(0, len(positions), batch_size):
-        chunk = positions[start : start + batch_size]
-        try:
-            results = await translate_items(
-                [
-                    {
-                        "link": entries[index].get("link", ""),
-                        "title": entries[index].get("title", ""),
-                        "summary": entries[index].get("summary", ""),
-                    }
-                    for index in chunk
-                ],
-                main_locale,
-                config,
-            )
-        except Exception as error:  # noqa: BLE001 - per-chunk isolation
-            logger.warning(
-                "report translation failed size=%d locale=%s error=%s",
-                len(chunk),
-                main_locale,
-                error,
-            )
-            continue
-        for index in chunk:
-            result = results.get(entries[index].get("link") or "")
-            if result is not None:
-                translated[index] = result
+    grouped: Dict[str, List[int]] = {"zh": [], "en": []}
+    for index in positions:
+        locale = detect_content_locale(
+            f"{entries[index].get('title', '')} {entries[index].get('summary', '')}"
+        )
+        grouped[locale].append(index)
+
+    for source_language, locale_positions in grouped.items():
+        target_locale = other_locale if source_language == main_locale else main_locale
+        for start in range(0, len(locale_positions), batch_size):
+            chunk = locale_positions[start : start + batch_size]
+            try:
+                results = await translate_items(
+                    [
+                        {
+                            "link": entries[index].get("link", ""),
+                            "title": entries[index].get("title", ""),
+                            "summary": entries[index].get("summary", ""),
+                        }
+                        for index in chunk
+                    ],
+                    target_locale,
+                    config,
+                    source_language=source_language,
+                )
+            except Exception as error:  # noqa: BLE001 - per-chunk isolation
+                logger.warning(
+                    "report translation failed size=%d locale=%s error=%s",
+                    len(chunk),
+                    target_locale,
+                    error,
+                )
+                continue
+            for index in chunk:
+                result = results.get(entries[index].get("link") or "")
+                if result is not None:
+                    result["source_locale"] = source_language
+                    result["target_locale"] = target_locale
+                    translated[index] = result
     return translated
 
 
@@ -724,6 +710,7 @@ async def store_reported(
     identity: Identity,
     *,
     rejected: List[Dict],
+    batch_id: str,
 ) -> Dict:
     """Persist scored items, crediting energy per displayable signal.
 
@@ -748,6 +735,7 @@ async def store_reported(
     inserted = 0
     hidden = 0
     duplicates = 0
+    inserted_ids: List[str] = []
 
     for index, entry in scored:
         # Scored entries address the article by ``link``; the rest of the dedup
@@ -775,7 +763,7 @@ async def store_reported(
                         origin=origin,
                         reported_by=user_id,
                         now=now,
-                        batch_id=str(entry["batch_id"]),
+                        batch_id=batch_id,
                         config=config,
                     ),
                 )
@@ -805,6 +793,7 @@ async def store_reported(
                         session, user_id, EVENT_REPORT_NEW, ENERGY_REPORT_NEW, row.id
                     )
                     inserted += 1
+                    inserted_ids.append(row.id)
         except Exception as exc:  # noqa: BLE001 - one bad item must not fail the batch
             if nested.is_active:
                 nested.rollback()
@@ -818,6 +807,7 @@ async def store_reported(
         "hidden": hidden,
         "duplicates": duplicates,
         "energy_credited": inserted,
+        "inserted_ids": inserted_ids,
     }
 
 
@@ -897,31 +887,46 @@ async def report_signals(items: list, ctx: Context, config: Dict) -> Dict[str, A
         # master's. Render the reported text into the main locale up front so
         # dedup compares like with like, and keep the slaver's own wording
         # aside — it is the source-locale translation.
-        main_locale = get_output_language(config)
         translated = await translate_reported(entries, config)
         renderable: List[Dict] = []
         renderable_positions: List[int] = []
         for index, entry in enumerate(entries):
-            source_language = str(entry.get("source_language") or "")
-            if source_language and source_language != main_locale:
-                result = translated.get(index)
-                if result is None:
-                    rejected.append(
-                        _reject(
-                            positions[index],
-                            str(entry.get("link") or ""),
-                            "untranslated: item",
-                        )
+            result = translated.get(index)
+            if result is None:
+                rejected.append(
+                    _reject(
+                        positions[index],
+                        str(entry.get("link") or ""),
+                        "untranslated: item",
                     )
-                    continue
+                )
+                continue
+            source_language = result["source_locale"]
+            target_language = result["target_locale"]
+            if source_language != target_language:
+                if source_language == get_output_language(config):
+                    entry["source_translation"] = {
+                        "locale": target_language,
+                        "title": result.get("title") or "",
+                        "summary": result.get("summary") or "",
+                        "keywords": result.get("keywords") or [],
+                    }
+                else:
+                    entry["source_translation"] = {
+                        "locale": source_language,
+                        "title": result.get("source_title") or entry.get("title", ""),
+                        "summary": result.get("source_summary") or entry.get("summary", ""),
+                        "keywords": result.get("source_keywords") or [],
+                    }
+                    entry["title"] = result.get("title") or entry.get("title", "")
+                    entry["summary"] = result.get("summary") or entry.get("summary", "")
+            else:
                 entry["source_translation"] = {
                     "locale": source_language,
                     "title": entry.get("title", ""),
                     "summary": entry.get("summary", ""),
-                    "keywords": entry.get("source_keywords") or [],
+                    "keywords": result.get("source_keywords") or [],
                 }
-                entry["title"] = result["title"]
-                entry["summary"] = result["summary"]
             renderable.append(entry)
             renderable_positions.append(positions[index])
         entries = renderable
@@ -969,11 +974,24 @@ async def report_signals(items: list, ctx: Context, config: Dict) -> Dict[str, A
             entry["_hidden"] = hidden
             paired.append((position, entry))
 
-        counters = await store_reported(
-            session, config, paired, identity, rejected=rejected
+        # Join the latest server batch so reported signals share its ordering.
+        # A first report into an empty database starts the first batch.
+        report_batch_id = session.scalar(
+            select(Signal.batch_id).order_by(Signal.batch_id.desc()).limit(1)
         )
+        if not report_batch_id:
+            now = datetime.now(timezone.utc)
+            report_batch_id = f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid.uuid4().hex}"
+        counters = await store_reported(
+            session, config, paired, identity, rejected=rejected, batch_id=report_batch_id
+        )
+        counters["batch_id"] = report_batch_id
         counters["duplicates"] += duplicates
         quota = _quota_payload(session, identity.user_id, config, window)
+
+    # A reported signal is a new signal for the shared pool, so the realtime
+    # subscribers are notified here as well as after the master's own fetch.
+    await _realtime_push(counters.get("inserted_ids") or [], config)
 
     logger.info(
         "report_signals user=%s received=%d inserted=%d hidden=%d duplicates=%d rejected=%d",
@@ -993,9 +1011,31 @@ async def report_signals(items: list, ctx: Context, config: Dict) -> Dict[str, A
         "duplicates": counters["duplicates"],
         "rejected": rejected,
         "energy_credited": counters["energy_credited"],
+        "batch_id": counters["batch_id"],
         "quota": quota,
         "server_time": _utc_now_iso(),
     }
+
+
+async def _realtime_push(signal_ids: List[str], config: Dict) -> None:
+    """Notify the realtime subscribers about newly arrived signals.
+
+    Delivery failures never fail a report: the signal is already stored, and
+    the scheduled digest still carries it.
+    """
+    if not signal_ids:
+        return
+    from src.push.runner import run_realtime_delivery, submit_delivery
+
+    async def job() -> None:
+        with session_scope() as session:
+            await run_realtime_delivery(session, config, signal_ids=signal_ids)
+
+    try:
+        if not submit_delivery(job):
+            await job()
+    except Exception as exc:  # noqa: BLE001 - a push must not fail a report
+        logger.warning("realtime delivery failed: %s", exc)
 
 
 def _quota_payload(
@@ -1103,10 +1143,8 @@ def create_master_mcp(config: Dict) -> FastMCP:
     async def report_signals_tool(items: list[dict], ctx: Context) -> dict[str, Any]:
         return await report_signals(items, ctx, config)
 
-    async def upsert_yield_pools_tool(
-        items: list[dict], reporter_key: str, ctx: Context
-    ) -> dict[str, Any]:
-        return await upsert_yield_pools(items, reporter_key, ctx, config)
+    async def upsert_yield_pools_tool(items: list[dict], ctx: Context) -> dict[str, Any]:
+        return await upsert_yield_pools(items, ctx, config)
 
     async def get_server_info_tool(ctx: Context) -> dict[str, Any]:
         identity = identity_from_context(ctx)
@@ -1140,19 +1178,19 @@ REPORT_SIGNALS_DESCRIPTION = (
     "Report signals collected locally by a slaver. Takes a flat 'items' array; "
     "each item needs title, content and source_name; url is optional and "
     "URL-less items are deduplicated with BM25 only. Items may carry summary, "
-    "published_at, assets, direction, source_language and source_keywords. "
-    "source_language is the locale the reported title/summary/keywords are "
-    "written in; master renders them into its own main locale and keeps the "
-    "slaver's wording as that locale's translation. Scoring and sector "
+    "published_at, assets and direction. published_at is a Unix timestamp in "
+    "seconds. Master detects the source language, translates the signal into "
+    "both supported languages, and generates keywords for each language. "
+    "Scoring and sector "
     "assignment are recomputed on master; unknown fields are ignored. Returns "
     "per-batch counters plus a 'rejected' list carrying the input index and a "
     "stable reason prefix."
 )
 
 UPSERT_YIELD_POOLS_DESCRIPTION = (
-    "Replace the entire yield-pool snapshot with a crawl result. Requires the "
-    "shared reporter_key configured in master's REPORTER_KEY; no manai-pic JWT "
-    "is used on this path. Takes a flat 'items' array; each item needs "
+    "Replace the entire yield-pool snapshot with a crawl result. Authenticated "
+    "with the caller's manai-pic JWT or with one of its user API keys. Takes "
+    "a flat 'items' array; each item needs "
     "pool_name, url, reference, protocol, chain, tvl_usd, apy_30d, apy_today "
     "and expiry_date. expiry_date may be null but the key must be present. "
     "The whole batch is validated first; any rejected item leaves the existing "
@@ -1195,7 +1233,6 @@ __all__ = [
     "EVENT_REPORT_NEW",
     "IDENTITY_SCOPE_KEY",
     "JWTAuthASGI",
-    "REPORTER_KEY_SCOPE_KEY",
     "create_master_mcp",
     "identity_from_context",
     "mount_master_mcp",

@@ -33,6 +33,7 @@ import segno
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
+from src import config
 from src.api.serializers import feed_source_item, source_item
 from src.config import PROJECT_ROOT, MAX_PREFERENCE_CHARS, get_mode, get_server_url
 from src.db.bootstrap import PLACEHOLDER_OWNER
@@ -46,6 +47,7 @@ from src.db.repositories import (
 )
 from src.db.session import session_scope
 from src.llm_protocol import LLM_PROTOCOLS
+from src.push.schedule import cron_to_schedule, schedule_to_cron
 from src.runtime import default_config_path, write_config_value
 
 
@@ -74,14 +76,11 @@ TELEGRAM_CHAT_ID_PATTERN = re.compile(r"@[A-Za-z0-9_]{4,64}|-?[0-9]{4,20}")
 DEFAULT_FETCH_INTERVAL_MINUTES = 60
 
 #: Timezone used when no browser timezone has been saved yet.
-DEFAULT_DELIVERY_TIMEZONE = "Asia/Shanghai"
+DEFAULT_DELIVERY_TIMEZONE = config.DEFAULT_DELIVERY_TIMEZONE
 
 #: Default console plans; cron schedules are stored in this order and edited
 #: as weekday names plus ``HH:MM``.
-DEFAULT_PUSH_SCHEDULES = (
-    {"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], "time": "09:00"},
-    {"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], "time": "17:00"},
-)
+DEFAULT_PUSH_SCHEDULES = config.DEFAULT_PUSH_SCHEDULES
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 CRON_WEEKDAY_NAMES = {"mon": "mon", "tue": "tue", "wed": "wed", "thu": "thu", "fri": "fri", "sat": "sat", "sun": "sun"}
 
@@ -110,34 +109,11 @@ def _as_float(value, default=None):
 
 def _cron_to_schedule(cron: str) -> dict | None:
     """Decode only simple minute/hour/weekdays cron schedules."""
-    parts = str(cron or "").split()
-    if len(parts) != 5 or not parts[0].isdigit() or not parts[1].isdigit():
-        return None
-    minute, hour = int(parts[0]), int(parts[1])
-    if not (0 <= minute < 60 and 0 <= hour < 24) or parts[2:4] != ["*", "*"]:
-        return None
-    weekday_field = parts[4].lower()
-    if weekday_field == "*":
-        days = list(WEEKDAYS)
-    else:
-        day_values = set()
-        for token in weekday_field.split(","):
-            if token in CRON_WEEKDAY_NAMES:
-                day_values.add(token)
-            elif token.isdigit() and 0 <= int(token) <= 7:
-                day_values.add(WEEKDAYS[(int(token) - 1) % 7])
-            else:
-                return None
-        if not day_values:
-            return None
-        days = [day for day in WEEKDAYS if day in day_values]
-    return {"days": days, "time": f"{hour:02d}:{minute:02d}"}
+    return cron_to_schedule(cron)
 
 
 def _schedule_to_cron(days: list[str], value: str) -> str:
-    hour, minute = value.split(":")
-    weekdays = ",".join(day for day in WEEKDAYS if day in days)
-    return f"{int(minute)} {int(hour)} * * {weekdays}"
+    return schedule_to_cron(days, value)
 
 
 def _delivery_state(config: dict) -> dict:
@@ -754,6 +730,8 @@ def build_console_router(guard) -> APIRouter:
         webhook = os.environ.get(key_name, "") if key_name else ""
         return {
             "enabled": bool(_feishu_config(request).get("enabled", False)),
+            "realtimeEnabled": bool(_feishu_config(request).get("realtimeEnabled", False)),
+            "scheduleEnabled": bool(_feishu_config(request).get("scheduleEnabled", True)),
             "apiKeyName": key_name,
             # Returned only to the console so the page can show it masked with a
             # reveal toggle; the PUT response and every other endpoint omit it.
@@ -771,6 +749,12 @@ def build_console_router(guard) -> APIRouter:
         enabled = payload.get("enabled", False)
         if not isinstance(enabled, bool):
             raise HTTPException(status_code=400, detail="enabled must be a boolean")
+        realtime_enabled = payload.get("realtimeEnabled", False)
+        if not isinstance(realtime_enabled, bool):
+            raise HTTPException(status_code=400, detail="realtimeEnabled must be a boolean")
+        schedule_enabled = payload.get("scheduleEnabled", True)
+        if not isinstance(schedule_enabled, bool):
+            raise HTTPException(status_code=400, detail="scheduleEnabled must be a boolean")
         current = _feishu_config(request)
         key_name = str(current.get("apiKeyName") or FEISHU_DEFAULT_KEY)
         webhook = str(payload.get("webhook") or "").strip()
@@ -780,7 +764,18 @@ def build_console_router(guard) -> APIRouter:
             _validate_endpoint(webhook)
         original_env = _write_env_value(key_name, webhook, clear=bool(payload.get("clear_webhook", False)))
         try:
-            _patch_config_section("push", {"feishu": {**current, "enabled": enabled, "apiKeyName": key_name}})
+            _patch_config_section(
+                "push",
+                {
+                    "feishu": {
+                        **current,
+                        "enabled": enabled,
+                        "realtimeEnabled": realtime_enabled,
+                        "scheduleEnabled": schedule_enabled,
+                        "apiKeyName": key_name,
+                    }
+                },
+            )
         except Exception:
             try:
                 _atomic_write_text(PROJECT_ROOT / ".env", original_env, 0o600)
@@ -793,7 +788,13 @@ def build_console_router(guard) -> APIRouter:
             os.environ[key_name] = webhook
         config = request.app.state.config
         push = config.setdefault("push", {})
-        push["feishu"] = {**(push.get("feishu") or {}), "enabled": enabled, "apiKeyName": key_name}
+        push["feishu"] = {
+            **(push.get("feishu") or {}),
+            "enabled": enabled,
+            "realtimeEnabled": realtime_enabled,
+            "scheduleEnabled": schedule_enabled,
+            "apiKeyName": key_name,
+        }
         return {"saved": True, "configured": bool(os.environ.get(key_name, "").strip())}
 
     @router.post("/api/console/feishu/test")
@@ -823,6 +824,8 @@ def build_console_router(guard) -> APIRouter:
         chat_id = str(current.get("chatId") or "")
         return {
             "enabled": bool(current.get("enabled", False)),
+            "realtimeEnabled": bool(current.get("realtimeEnabled", False)),
+            "scheduleEnabled": bool(current.get("scheduleEnabled", True)),
             "apiKeyName": key_name,
             # Returned only to the console so the page can show it masked with a
             # reveal toggle; the PUT response and every other endpoint omit it.
@@ -842,6 +845,12 @@ def build_console_router(guard) -> APIRouter:
         enabled = payload.get("enabled", False)
         if not isinstance(enabled, bool):
             raise HTTPException(status_code=400, detail="enabled must be a boolean")
+        realtime_enabled = payload.get("realtimeEnabled", False)
+        if not isinstance(realtime_enabled, bool):
+            raise HTTPException(status_code=400, detail="realtimeEnabled must be a boolean")
+        schedule_enabled = payload.get("scheduleEnabled", True)
+        if not isinstance(schedule_enabled, bool):
+            raise HTTPException(status_code=400, detail="scheduleEnabled must be a boolean")
         current = _telegram_config(request)
         key_name = str(current.get("apiKeyName") or TELEGRAM_DEFAULT_KEY)
         token = str(payload.get("botToken") or "").strip()
@@ -854,7 +863,16 @@ def build_console_router(guard) -> APIRouter:
         try:
             _patch_config_section(
                 "push",
-                {"telegram": {**current, "enabled": enabled, "apiKeyName": key_name, "chatId": chat_id}},
+                {
+                    "telegram": {
+                        **current,
+                        "enabled": enabled,
+                        "realtimeEnabled": realtime_enabled,
+                        "scheduleEnabled": schedule_enabled,
+                        "apiKeyName": key_name,
+                        "chatId": chat_id,
+                    }
+                },
             )
         except Exception:
             try:
@@ -871,6 +889,8 @@ def build_console_router(guard) -> APIRouter:
         push["telegram"] = {
             **(push.get("telegram") or {}),
             "enabled": enabled,
+            "realtimeEnabled": realtime_enabled,
+            "scheduleEnabled": schedule_enabled,
             "apiKeyName": key_name,
             "chatId": chat_id,
         }

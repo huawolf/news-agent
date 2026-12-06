@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
+from urllib.parse import urlparse
 
 from src.app_logging import configure_logging
 from src.config import (
@@ -12,9 +14,9 @@ from src.config import (
     load_config,
     redact_database_url,
 )
-from src.db.bootstrap import bootstrap
+from src.db.bootstrap import bootstrap, current_revision
 from src.db.repositories import get_setting
-from src.db.session import session_scope
+from src.db.session import get_engine, session_scope
 from src.push.digest import push_digest
 from src.server import run_server
 from src.runtime import ensure_runtime_dirs
@@ -53,10 +55,23 @@ async def run_push(config: dict) -> None:
 SERVICE_ACTIONS = ("install", "uninstall", "start", "stop", "restart", "status")
 
 
+def _safe_error(exc: Exception, database_url: str) -> str:
+    """An error message that cannot leak the database password."""
+    message = str(exc)
+    redacted = redact_database_url(database_url)
+    for secret in (database_url, redacted):
+        if secret:
+            message = message.replace(secret, redacted)
+    password = urlparse(database_url).password
+    if password:
+        message = message.replace(password, "***")
+    return f"{type(exc).__name__}: {message}"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="news-agent")
     parser.add_argument(
-        "command", choices=("serve", "fetch", "push", "check", "service")
+        "command", choices=("serve", "fetch", "push", "check", "migrate", "service")
     )
     # Only meaningful for ``service``; ``install.sh`` / ``install.ps1`` call
     # ``service install`` then ``service restart``.
@@ -84,6 +99,38 @@ def main() -> int:
     )
     if args.command == "serve":
         run_server(args.host, args.port, args.config)
+    elif args.command == "migrate":
+        # One command that brings any supported database to the current
+        # schema: migrations first, then the backend indexes and the seed.
+        database_url = get_database_url(config)
+        try:
+            stats = bootstrap(config)
+        except Exception as exc:  # noqa: BLE001 - report, do not traceback
+            print(
+                {
+                    "migrated": False,
+                    "database": redact_database_url(database_url),
+                    "schema": get_schema(config),
+                    "error": _safe_error(exc, database_url),
+                    "hint": (
+                        "Check that the database server is reachable, the database "
+                        "exists, and the credentials in config.json or "
+                        "NEWS_AGENT_DATABASE_URL can create tables."
+                    ),
+                },
+                file=sys.stderr,
+            )
+            return 1
+        engine = get_engine(get_database_url(config), get_schema(config))
+        print(
+            {
+                "migrated": True,
+                "database": redact_database_url(get_database_url(config)),
+                "schema": get_schema(config),
+                "revision": current_revision(engine),
+                "seed": stats,
+            }
+        )
     elif args.command == "fetch":
         bootstrap(config)
         configure_logging(

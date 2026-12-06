@@ -55,6 +55,9 @@ fi
 echo "Syncing locked runtime dependencies..."
 uv sync --locked --no-dev
 
+echo "Upgrading the database schema and importing defaults..."
+uv run --no-sync python -m src.main migrate
+
 echo "Installing the per-user local service..."
 uv run --no-sync python -m src.main service install
 
@@ -63,7 +66,7 @@ uv run --no-sync python -m src.main service restart
 
 echo "Checking local service health..."
 for attempt in {1..30}; do
-    if curl --silent --fail http://127.0.0.1:12301/api/status >/dev/null 2>&1; then
+    if curl --silent --fail http://127.0.0.1:12301/ >/dev/null 2>&1; then
         echo "News Agent is ready at http://127.0.0.1:12301"
         exit 0
     fi

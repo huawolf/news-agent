@@ -22,39 +22,21 @@ earliest rule that catches it and the reason is unambiguous.
 """
 from __future__ import annotations
 
-import json
 import logging
-from datetime import datetime, timezone
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 from src.api.serializers import signal_items
-from src.config import get_mode, get_output_language, get_push_limits
-from src.db.bootstrap import SLAVER_WATCHLIST_OWNER
 from src.db.repositories import (
+    PUBLIC_TARGET,
     get_github_cache,
-    list_watchlist,
     pushed_github_urls,
-    pushed_signal_ids,
     recent_signals,
     record_github_pushes,
     record_signal_pushes,
-    set_setting,
 )
-from src.translation import resolve_locale
-
 from . import send_to_platforms
 
 logger = logging.getLogger(__name__)
-
-
-#: One digest per locale, so a Chinese portal reader never sees the English
-#: push of the same morning. ``latest_digest`` itself stays as the main-locale
-#: key for backward compatibility with existing readers.
-DIGEST_KEY = "latest_digest:{locale}"
-
-
-def digest_key(locale: str) -> str:
-    return DIGEST_KEY.format(locale=locale or "en")
 
 
 def _github_item(repo: dict) -> dict:
@@ -158,12 +140,12 @@ def _hot_section(
     config: dict,
     candidates: Sequence[Any],
     *,
+    limits: dict,
     ledger: AssetLedger,
     topic_ledger: TopicLedger,
     exclude_ids: set[str],
 ) -> list:
     """The highest-scoring signals of the last 24 hours (§5.3 rule 1)."""
-    limits = get_push_limits(config)
     if limits["hot"] <= 0:
         return []
     return ledger.select(
@@ -179,6 +161,7 @@ def _watchlist_section(
     candidates: Sequence[Any],
     watch_assets: set[str],
     *,
+    limits: dict,
     ledger: AssetLedger,
     topic_ledger: TopicLedger,
     exclude_ids: set[str],
@@ -190,7 +173,6 @@ def _watchlist_section(
     ten distinct assets. The asset ledger is shared with the hot section, so
     an asset the hot section already spent cannot reappear here.
     """
-    limits = get_push_limits(config)
     if limits["watchlist"] <= 0:
         return []
     if not watch_assets:
@@ -206,17 +188,25 @@ def _watchlist_section(
     )
 
 
-def _github_section(session, config: dict, *, exclude_ids: set[str]) -> list:
+def _github_section(
+    session,
+    config: dict,
+    *,
+    limits: dict,
+    target_id: str = PUBLIC_TARGET,
+    exclude_ids: set[str],
+) -> list:
     """GitHub repos from the trending cache, minus what was pushed before.
 
     GitHub Trending lives outside the signal pool (§5.4), so it has its own
     push history and its own window. When the cache is empty the section
     falls back to legacy GitHub signal rows.
     """
-    limits = get_push_limits(config)
     if limits["github"] <= 0:
         return []
-    pushed = pushed_github_urls(session, window_days=limits["github_window_days"])
+    pushed = pushed_github_urls(
+        session, target_id=target_id, window_days=limits["github_window_days"]
+    )
     cache = get_github_cache(session)
     if cache:
         # The cached GitHub payload is locale-independent raw text, so it is
@@ -240,67 +230,43 @@ def _github_section(session, config: dict, *, exclude_ids: set[str]) -> list:
     return signal_items(session, rows)
 
 
-def build_digest(session, config: dict, locale: str = "") -> dict:
+def build_digest(
+    session,
+    config: dict,
+    locale: str = "",
+    *,
+    target_id: str = PUBLIC_TARGET,
+    watch_assets: Optional[set] = None,
+    limits: Optional[dict] = None,
+    owner: Optional[str] = None,
+    ids: Optional[Iterable[str]] = None,
+    include_github: bool = True,
+) -> dict:
     """Compile the push payload in one locale.
 
     Only title / summary / keywords switch language; ``content`` is never part
     of a digest, so nothing here needs the source-language body.
+
+    ``target_id`` scopes the already-pushed memory, so two channels never
+    suppress each other. ``watch_assets`` and ``limits`` let one user's
+    digest use that user's own watchlist and caps.
+
+    The selection rules live in :mod:`src.push.delivery`, which every push
+    target shares; this function is the shared-channel entry point into it.
     """
-    main_locale = get_output_language(config)
-    content_locale = resolve_locale(locale, config)
-    already_pushed = pushed_signal_ids(session)
+    from src.push.delivery import build_delivery
 
-    # One candidate pool for both signal sections. The sections differ in
-    # *which* signals they prefer, not in how they compete: the hot section
-    # takes the highest scores, the watchlist section takes what is left.
-    # A shared pool is what keeps an asset from being spent twice (§5.3).
-    limits = get_push_limits(config)
-    candidates = recent_signals(
+    return build_delivery(
         session,
-        hours=24,
-        is_github=False,
-        min_final_score=limits["min_score"],
-        # The digest ranks by score, not by arrival: a 45-point roundup page
-        # from the newest batch must not outrank a 100-point signal that
-        # arrived an hour earlier.
-        order="score",
-        # Event, asset and topic gates can reject many high-scoring rows.
-        # Widen the candidate window so the digest can still fill its slots
-        # with distinct important signals instead of stopping at the first
-        # cluster of duplicates.
-        limit=min(500, max(100, (limits["hot"] + limits["watchlist"]) * 10)),
-    )
-    owner = "public" if get_mode(config) == "master" else SLAVER_WATCHLIST_OWNER
-    watch_assets = {row.asset for row in list_watchlist(session, owner)}
-
-    ledger = AssetLedger()
-    topic_ledger = TopicLedger(limits["max_per_topic"])
-    hot = _hot_section(
         config,
-        candidates,
-        ledger=ledger,
-        topic_ledger=topic_ledger,
-        exclude_ids=already_pushed,
+        target_id=target_id,
+        locale=locale,
+        watch_assets=watch_assets,
+        limits=limits,
+        ids=ids,
+        include_github=include_github,
+        owner=owner,
     )
-    selected = {row.id for row in hot}
-    watch = _watchlist_section(
-        config,
-        candidates,
-        watch_assets,
-        ledger=ledger,
-        topic_ledger=topic_ledger,
-        exclude_ids=selected | already_pushed,
-    )
-    selected.update(row.id for row in watch)
-    github = _github_section(session, config, exclude_ids=selected)
-
-    return {
-        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "locale": content_locale,
-        "hot": signal_items(session, hot, locale=content_locale, main_locale=main_locale),
-        "watchlist": signal_items(session, watch, locale=content_locale, main_locale=main_locale),
-        "github": github,
-    }
 
 
 DIGEST_SECTIONS = {
@@ -330,9 +296,6 @@ def digest_markdown(digest: dict) -> str:
 
 async def push_digest(session, config: dict, locale: str = "") -> dict:
     digest = build_digest(session, config, locale)
-    set_setting(session, digest_key(digest["locale"]), json.dumps(digest, ensure_ascii=False))
-    if digest["locale"] == get_output_language(config):
-        set_setting(session, "latest_digest", json.dumps(digest, ensure_ascii=False))
     await send_to_platforms(
         digest_markdown(digest),
         config.get("push") or {},
@@ -340,10 +303,11 @@ async def push_digest(session, config: dict, locale: str = "") -> dict:
     )
     # Written only after the digest was sent: the push history records what
     # was actually pushed, never merely pooled (§5.3 rule 2).
-    record_github_pushes(session, digest.get("github") or [])
+    record_github_pushes(session, digest.get("github") or [], target_id=PUBLIC_TARGET)
     record_signal_pushes(
         session,
         (digest.get("hot") or []) + (digest.get("watchlist") or []),
+        target_id=PUBLIC_TARGET,
         locale=digest["locale"],
     )
     return digest
