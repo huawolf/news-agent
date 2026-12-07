@@ -154,6 +154,12 @@ tools, templates, and awesome-lists score below 60.
 - Return at most 5 assets, ordered by direct relevance. Return an empty array when there is
   no explicit asset.
 
+`reported_assets` in an input is an upstream candidate list, not a score or a completed
+judgment. Use the title and content to verify whether a reported asset is the most directly
+affected asset. When supported by the facts, keep relevant reported assets in the output
+and evaluate the direction threshold against that asset. Do not treat the presence of
+`reported_assets` as evidence that an item is low-content, low-value, or aggregated.
+
 `direction` is a single signal-level value based on the most affected related asset:
 
 - `bullish`: A reasonable expectation that the asset rises by 2% or more.

@@ -47,6 +47,7 @@ Asset rules:
 - At most five assets are allowed per signal. If no standard form is known, omit the asset rather than emitting a placeholder or a Chinese name.
 - The application removes surrounding whitespace and `$`, removes internal whitespace, uppercases, deduplicates, and discards non-ASCII and overlong values. Discarding Chinese is intentional: accepting it would reintroduce a second spelling of the same entity.
 - There is no ticker-existence validation because there is no asset master table. The hard spelling rule plus deterministic normalization is the current contract.
+- When master re-scores a reported signal, the reporter's normalized assets are included in the scoring input as `reported_assets`. They are candidate identifiers rather than a trusted direction. The model verifies them against the title and content, then evaluates the direction threshold against the most directly affected reported asset.
 
 Direction:
 
@@ -134,6 +135,10 @@ already-pushed memory differ between targets.
 The first two limits are editable from 0 to 100; 0 disables that section. `delivery.push_limits.max_per_topic` (default 3) is shared by both signal sections. The topic key is `sectors[0]`, falling back to `source_name`. Under a tight quota, send fewer items rather than filling with low-score content.
 
 `delivery.push_limits.min_score` defaults to 80 and is applied as `final_score > min_score`; exactly 80 does not qualify. Digest candidates are sorted by `final_score`, not arrival order. The portal's default batch-first ordering must not be reused for digests.
+
+Per-user display preferences are configured on the settings page and apply to both the portal query and that user's Feishu delivery. The default is `GLOBAL` plus `CN`, `bullish` plus `bearish`, and `final_score > 80`. A user-specific region or direction filter narrows both realtime and scheduled Feishu candidates. Region-less crypto, commodity, and frontier-technology signals remain eligible under any region selection.
+
+Realtime delivery uses a compact message instead of the scheduled digest template. It combines the selected hot and watchlist signals under the `热点资讯（YYYY-MM-DD HH:MM UTC）` heading, numbers each item, and renders the title, summary, and finally a Markdown `原文链接` pointing to that signal's source URL on one line. Scheduled delivery keeps the full digest sections and summaries.
 
 Four filters apply in order:
 
