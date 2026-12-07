@@ -107,6 +107,7 @@ def public_signals(
             offset=(page - 1) * page_size,
             locale=content_locale,
             main_locale=main_locale,
+            include_content=False,
         )
         return {
             "items": signal_items(session, rows[:page_size], locale=content_locale, main_locale=main_locale),

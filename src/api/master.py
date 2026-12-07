@@ -164,7 +164,7 @@ def _watchlist_owner_for(session, identity: Optional[Identity]) -> str:
 
 
 @router.get("/api/server/signals")
-async def public_signals(
+def public_signals(
     request: Request,
     group: str = "all",
     sector: str | None = None,
@@ -221,6 +221,7 @@ async def public_signals(
             offset=(page - 1) * page_size,
             locale=content_locale,
             main_locale=main_locale,
+            include_content=False,
         )
         if group == "watchlist" and not list_watchlist(session, watchlist_owner):
             rows = []
