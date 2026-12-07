@@ -80,6 +80,7 @@ from src.translation import (
 )
 
 logger = logging.getLogger(__name__)
+audit_logger = logging.getLogger("src.audit.report")
 
 # Where the ASGI wrapper leaves the verified identity. Tools read it from the
 # request scope, which is the same dict the wrapper wrote to.
@@ -736,6 +737,8 @@ async def store_reported(
     hidden = 0
     duplicates = 0
     inserted_ids: List[str] = []
+    hidden_ids: List[str] = []
+    stored_ids: List[str] = []
 
     for index, entry in scored:
         # Scored entries address the article by ``link``; the rest of the dedup
@@ -769,8 +772,10 @@ async def store_reported(
                 )
                 session.flush()
                 refresh_sqlite_fts(session, [row.url_hash])
+                stored_ids.append(row.id)
                 if entry.get("_hidden"):
                     hidden += 1
+                    hidden_ids.append(row.id)
                 else:
                     source = entry.get("source_translation")
                     if isinstance(source, dict) and source.get("locale"):
@@ -808,15 +813,63 @@ async def store_reported(
         "duplicates": duplicates,
         "energy_credited": inserted,
         "inserted_ids": inserted_ids,
+        "hidden_ids": hidden_ids,
+        "stored_ids": stored_ids,
+    }
+
+
+def _one_line(value: Any, limit: int = 500) -> str:
+    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+    return text if len(text) <= limit else f"{text[:limit]}..."
+
+
+def _report_item_log(entry: Dict, *, queue_id: str = "", index: int = -1) -> str:
+    published = entry.get("published")
+    if isinstance(published, datetime):
+        published = published.astimezone(timezone.utc).isoformat()
+    assets = entry.get("assets") or []
+    return (
+        f"queue_id={queue_id or '-'} index={index} "
+        f"url={_one_line(entry.get('url') or entry.get('link'), 2048)!r} "
+        f"title={_one_line(entry.get('title'), 512)!r} "
+        f"source={_one_line(entry.get('source'), 128)!r} "
+        f"published={published or '-'} assets={assets} "
+        f"direction={entry.get('direction') or 'neutral'}"
+    )
+
+
+def _queue_result_metadata(
+    entry: Dict[str, Any], outcome: str, **details: Any
+) -> Dict[str, Any]:
+    published = entry.get("published")
+    if isinstance(published, datetime):
+        published = published.astimezone(timezone.utc).isoformat()
+    return {
+        "outcome": outcome,
+        "item": {
+            "title": entry.get("title") or "",
+            "summary": entry.get("summary") or "",
+            "url": entry.get("url") or entry.get("link") or "",
+            "source": entry.get("source") or "",
+            "published_at": published,
+            "assets": list(entry.get("assets") or []),
+            "direction": entry.get("direction") or "neutral",
+        },
+        **details,
     }
 
 
 async def report_signals(items: list, ctx: Context, config: Dict) -> Dict[str, Any]:
-    """Report locally collected signals to master (§6.3).
+    """Validate locally collected signals and append them to the report queue.
 
     The signature keeps ``items`` a flat list of dicts on purpose: a Pydantic
     model parameter would make the SDK wrap the payload (``{"payload": {...}}``)
     and one invalid item would fail the entire array.
+
+    This tool deliberately performs no translation, deduplication or LLM
+    scoring. A separate worker owns that slow path, so an MCP request cannot
+    hold a database transaction or the web event loop open while a model is
+    responding.
     """
     identity = identity_from_context(ctx)
     received = len(items or [])
@@ -828,192 +881,374 @@ async def report_signals(items: list, ctx: Context, config: Dict) -> Dict[str, A
     for index, raw in enumerate(items or []):
         checked = validate_item(index, raw)
         if not checked["ok"]:
-            rejected.append(checked["reject"])
+            rejection = checked["reject"]
+            rejected.append(rejection)
+            logger.warning(
+                "report_signals rejected user=%s index=%d url=%r reason=%s",
+                identity.user_id,
+                index,
+                _one_line(rejection.get("url"), 2048),
+                rejection.get("reason"),
+            )
             continue
         entries.append(checked["entry"])
         positions.append(index)
+
+    from src.report_queue import enqueue_report_entries
+
+    # Reject malformed URLs before they become durable work. Semantic URL and
+    # BM25 duplicate decisions need the database and belong to the worker.
+    queue_entries: List[Dict] = []
+    for position, entry in zip(positions, entries, strict=True):
+        prepared = prepare_candidate({
+            **entry,
+            "url": entry.get("url", entry.get("link")),
+        })
+        if prepared is None:
+            rejection = _reject(
+                position, str(entry.get("link") or ""), "invalid_url"
+            )
+            rejected.append(rejection)
+            logger.warning(
+                "report_signals rejected user=%s index=%d url=%r reason=invalid_url",
+                identity.user_id,
+                position,
+                rejection["url"],
+            )
+            continue
+        queue_entries.append({**entry, "__report_index": position})
 
     report_config = get_report_config(config)
     window = quota_window(report_config["quota_timezone"])
     with session_scope() as session:
         project(session, identity)
-
-        # Cheap URL dedup comes first: a retry of a batch that already landed
-        # must not consume the reporter's daily scoring budget.  BM25 waits
-        # until after translation so it compares same-language text.
-        url_entries: List[Dict] = []
-        url_positions: List[int] = []
-        url_duplicates = 0
-        for position, entry in zip(positions, entries, strict=True):
-            prepared = prepare_candidate({
-                **entry,
-                "url": entry.get("url", entry.get("link")),
-            })
-            if prepared is None:
-                rejected.append(
-                    _reject(position, str(entry.get("link") or ""), "invalid_url")
-                )
-                continue
-            if apply_url_duplicate(session, prepared):
-                url_duplicates += 1
-                continue
-            url_entries.append(entry)
-            url_positions.append(position)
-
-        reserved = reserve_scoring_slots(
-            session,
-            identity.user_id,
-            window.usage_date,
-            report_config["daily_limit_per_user"],
-            len(url_entries),
-        )
-        if reserved < len(url_entries):
-            for position, entry in zip(
-                url_positions[reserved:], url_entries[reserved:], strict=True
-            ):
-                rejected.append(
-                    _reject(
-                        position,
-                        str(entry.get("link") or ""),
-                        "quota_exceeded: daily scoring limit",
-                    )
-                )
-            url_entries = url_entries[:reserved]
-            url_positions = url_positions[:reserved]
-        entries = url_entries
-        positions = url_positions
-
-        # A slaver speaks one language, the main ``signal`` table speaks the
-        # master's. Render the reported text into the main locale up front so
-        # dedup compares like with like, and keep the slaver's own wording
-        # aside — it is the source-locale translation.
-        translated = await translate_reported(entries, config)
-        renderable: List[Dict] = []
-        renderable_positions: List[int] = []
-        for index, entry in enumerate(entries):
-            result = translated.get(index)
-            if result is None:
-                rejected.append(
-                    _reject(
-                        positions[index],
-                        str(entry.get("link") or ""),
-                        "untranslated: item",
-                    )
-                )
-                continue
-            source_language = result["source_locale"]
-            target_language = result["target_locale"]
-            if source_language != target_language:
-                if source_language == get_output_language(config):
-                    entry["source_translation"] = {
-                        "locale": target_language,
-                        "title": result.get("title") or "",
-                        "summary": result.get("summary") or "",
-                        "keywords": result.get("keywords") or [],
-                    }
-                else:
-                    entry["source_translation"] = {
-                        "locale": source_language,
-                        "title": result.get("source_title") or entry.get("title", ""),
-                        "summary": result.get("source_summary") or entry.get("summary", ""),
-                        "keywords": result.get("source_keywords") or [],
-                    }
-                    entry["title"] = result.get("title") or entry.get("title", "")
-                    entry["summary"] = result.get("summary") or entry.get("summary", "")
-            else:
-                entry["source_translation"] = {
-                    "locale": source_language,
-                    "title": entry.get("title", ""),
-                    "summary": entry.get("summary", ""),
-                    "keywords": result.get("source_keywords") or [],
-                }
-            renderable.append(entry)
-            renderable_positions.append(positions[index])
-        entries = renderable
-        positions = renderable_positions
-
-        unique_entries: List[Dict] = []
-        unique_positions: List[int] = []
-        duplicates = url_duplicates
-        for position, entry in zip(positions, entries, strict=True):
-            score_key = entry.get("link") or f"urn:news-agent:signal:{uuid.uuid4().hex}"
-            prepared = prepare_candidate({
-                **entry,
-                "url": entry.get("url", entry.get("link")),
-                "link": score_key,
-            })
-            if prepared is None:
-                rejected.append(_reject(position, str(entry.get("link") or ""), "invalid_url"))
-                continue
-            nested = session.begin_nested()
-            with nested:
-                is_duplicate, _decision = await apply_dedup(session, config, prepared)
-            if is_duplicate:
-                duplicates += 1
-                continue
-            unique_entries.append({**entry, "link": score_key})
-            unique_positions.append(position)
-
-        scored, historical_ids = await score_reported(unique_entries, config, session)
-
-        paired: List[tuple] = []
-        for position, entry in zip(unique_positions, scored, strict=True):
-            if SCORED_FLAG in entry and not entry.get(SCORED_FLAG):
-                # The scoring prompt removes duplicate items from the response.
-                # Missing output is a duplicate, not a rejected report item.
-                duplicates += 1
-                continue
-            if entry.get("is_duplicate") and (
-                not entry.get("duplicate_of")
-                or str(entry.get("duplicate_of") or "") in historical_ids
-            ):
-                duplicates += 1
-                continue
-            hidden, stored_score = classify_scored_entry(entry)
-            entry["score"] = stored_score
-            entry["_hidden"] = hidden
-            paired.append((position, entry))
-
-        # Join the latest server batch so reported signals share its ordering.
-        # A first report into an empty database starts the first batch.
-        report_batch_id = session.scalar(
-            select(Signal.batch_id).order_by(Signal.batch_id.desc()).limit(1)
-        )
-        if not report_batch_id:
-            now = datetime.now(timezone.utc)
-            report_batch_id = f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid.uuid4().hex}"
-        counters = await store_reported(
-            session, config, paired, identity, rejected=rejected, batch_id=report_batch_id
-        )
-        counters["batch_id"] = report_batch_id
-        counters["duplicates"] += duplicates
         quota = _quota_payload(session, identity.user_id, config, window)
 
-    # A reported signal is a new signal for the shared pool, so the realtime
-    # subscribers are notified here as well as after the master's own fetch.
-    await _realtime_push(counters.get("inserted_ids") or [], config)
+    queue_batch_id = (
+        f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid.uuid4().hex}"
+    )
+    queue_ids = enqueue_report_entries(
+        identity.user_id,
+        queue_entries,
+        queue_batch_id=queue_batch_id,
+    )
+
+    for queue_id, entry in zip(queue_ids, queue_entries, strict=True):
+        detail = _report_item_log(
+            entry,
+            queue_id=queue_id,
+            index=int(entry.get("__report_index", -1)),
+        )
+        logger.info(
+            "report_signals accepted user=%s queue_batch_id=%s %s",
+            identity.user_id,
+            queue_batch_id,
+            detail,
+        )
+        audit_logger.info(
+            "report received user=%s queue_batch_id=%s %s",
+            identity.user_id,
+            queue_batch_id,
+            detail,
+        )
 
     logger.info(
-        "report_signals user=%s received=%d inserted=%d hidden=%d duplicates=%d rejected=%d",
+        "report_signals queued user=%s queue_batch_id=%s received=%d queued=%d rejected=%d",
         identity.user_id,
+        queue_batch_id,
         received,
-        counters["inserted"],
-        counters["hidden"],
-        counters["duplicates"],
+        len(queue_ids),
         len(rejected),
     )
 
     return {
         "received": received,
+        "accepted": len(queue_ids),
+        "queued": len(queue_ids),
+        "scored": 0,
+        "inserted": 0,
+        "hidden": 0,
+        "duplicates": 0,
+        "rejected": rejected,
+        "energy_credited": 0,
+        "queue_ids": queue_ids,
+        "queue_batch_id": queue_batch_id if queue_ids else "",
+        "status": "queued",
+        "quota": quota,
+        "server_time": _utc_now_iso(),
+    }
+
+
+def _queue_entry_payload(entry: Dict) -> Dict:
+    payload = dict(entry)
+    published = payload.get("published")
+    if isinstance(published, str) and published:
+        try:
+            payload["published"] = datetime.fromisoformat(
+                published.replace("Z", "+00:00")
+            )
+        except ValueError:
+            payload["published"] = None
+    return payload
+
+
+async def process_report_entry(
+    session: Session,
+    config: Dict,
+    user_id: str,
+    entry: Dict,
+) -> Dict[str, Any]:
+    """Translate, deduplicate, score, store and push one queued report item."""
+    identity = Identity(user_id=str(user_id))
+    entry = _queue_entry_payload(entry)
+    report_index = int(entry.pop("__report_index", 0) or 0)
+    report_config = get_report_config(config)
+    window = quota_window(report_config["quota_timezone"])
+    rejected: List[Dict] = []
+
+    prepared = prepare_candidate(
+        {**entry, "url": entry.get("url", entry.get("link"))}
+    )
+    if prepared is None:
+        raise ValueError("invalid_url")
+    if apply_url_duplicate(session, prepared):
+        return {
+            **_queue_result_metadata(
+                entry,
+                "duplicate",
+                match_level="url",
+                reason="canonical url already stored",
+                duplicate_of="",
+            ),
+            "received": 1,
+            "scored": 0,
+            "inserted": 0,
+            "hidden": 0,
+            "duplicates": 1,
+            "rejected": [],
+            "energy_credited": 0,
+            "inserted_ids": [],
+            "batch_id": "",
+            "quota": _quota_payload(session, identity.user_id, config, window),
+        }
+
+    reserved = reserve_scoring_slots(
+        session,
+        identity.user_id,
+        window.usage_date,
+        report_config["daily_limit_per_user"],
+        1,
+    )
+    if not reserved:
+        rejected.append(
+            _reject(
+                report_index,
+                str(entry.get("link") or ""),
+                "quota_exceeded: daily scoring limit",
+            )
+        )
+        return {
+            **_queue_result_metadata(
+                entry,
+                "rejected",
+                reason="quota_exceeded: daily scoring limit",
+            ),
+            "received": 1,
+            "scored": 0,
+            "inserted": 0,
+            "hidden": 0,
+            "duplicates": 0,
+            "rejected": rejected,
+            "energy_credited": 0,
+            "inserted_ids": [],
+            "batch_id": "",
+            "quota": _quota_payload(session, identity.user_id, config, window),
+        }
+
+    translated = await translate_reported([entry], config)
+    result = translated.get(0)
+    if result is None:
+        raise RuntimeError("untranslated: item")
+    source_language = result["source_locale"]
+    target_language = result["target_locale"]
+    if source_language != target_language:
+        if source_language == get_output_language(config):
+            entry["source_translation"] = {
+                "locale": target_language,
+                "title": result.get("title") or "",
+                "summary": result.get("summary") or "",
+                "keywords": result.get("keywords") or [],
+            }
+        else:
+            entry["source_translation"] = {
+                "locale": source_language,
+                "title": result.get("source_title") or entry.get("title", ""),
+                "summary": result.get("source_summary") or entry.get("summary", ""),
+                "keywords": result.get("source_keywords") or [],
+            }
+            entry["title"] = result.get("title") or entry.get("title", "")
+            entry["summary"] = result.get("summary") or entry.get("summary", "")
+    else:
+        entry["source_translation"] = {
+            "locale": source_language,
+            "title": entry.get("title", ""),
+            "summary": entry.get("summary", ""),
+            "keywords": result.get("source_keywords") or [],
+        }
+
+    score_key = entry.get("link") or f"urn:news-agent:signal:{uuid.uuid4().hex}"
+    entry = {**entry, "link": score_key}
+    prepared = prepare_candidate(
+        {**entry, "url": entry.get("url", entry.get("link"))}
+    )
+    if prepared is None:
+        raise ValueError("invalid_url")
+    duplicate = False
+    nested = session.begin_nested()
+    with nested:
+        duplicate, dedup_decision = await apply_dedup(session, config, prepared)
+    if duplicate:
+        return {
+            **_queue_result_metadata(
+                entry,
+                "duplicate",
+                match_level=dedup_decision.match_level,
+                decided_by=dedup_decision.decided_by,
+                duplicate_of=(
+                    dedup_decision.matched_signal.id
+                    if dedup_decision.matched_signal is not None
+                    else ""
+                ),
+                bm25_score=dedup_decision.bm25_score,
+                confidence=dedup_decision.confidence,
+                reason=dedup_decision.reason,
+            ),
+            "received": 1,
+            "scored": 0,
+            "inserted": 0,
+            "hidden": 0,
+            "duplicates": 1,
+            "rejected": [],
+            "energy_credited": 0,
+            "inserted_ids": [],
+            "batch_id": "",
+            "quota": _quota_payload(session, identity.user_id, config, window),
+        }
+
+    scored, historical_ids = await score_reported([entry], config, session)
+    if not scored:
+        raise RuntimeError("scoring returned no item")
+    scored_entry = scored[0]
+    if SCORED_FLAG in scored_entry and not scored_entry.get(SCORED_FLAG):
+        duplicate = True
+    elif scored_entry.get("is_duplicate") and (
+        not scored_entry.get("duplicate_of")
+        or str(scored_entry.get("duplicate_of") or "") in historical_ids
+    ):
+        duplicate = True
+    if duplicate:
+        duplicate_reason = "scoring model omitted the item as a duplicate"
+        if scored_entry.get("is_duplicate"):
+            duplicate_reason = "scoring model identified an existing duplicate"
+        return {
+            **_queue_result_metadata(
+                entry,
+                "duplicate",
+                match_level="scoring",
+                decided_by="llm",
+                duplicate_of=str(scored_entry.get("duplicate_of") or ""),
+                reason=duplicate_reason,
+            ),
+            "received": 1,
+            "scored": 0,
+            "inserted": 0,
+            "hidden": 0,
+            "duplicates": 1,
+            "rejected": [],
+            "energy_credited": 0,
+            "inserted_ids": [],
+            "batch_id": "",
+            "quota": _quota_payload(session, identity.user_id, config, window),
+        }
+
+    hidden, stored_score = classify_scored_entry(scored_entry)
+    scored_entry["score"] = stored_score
+    scored_entry["_hidden"] = hidden
+    report_batch_id = session.scalar(
+        select(Signal.batch_id).order_by(Signal.batch_id.desc()).limit(1)
+    )
+    if not report_batch_id:
+        now = datetime.now(timezone.utc)
+        report_batch_id = f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid.uuid4().hex}"
+    counters = await store_reported(
+        session,
+        config,
+        [(report_index, scored_entry)],
+        identity,
+        rejected=rejected,
+        batch_id=report_batch_id,
+    )
+    counters["batch_id"] = report_batch_id
+    await _realtime_push(counters.get("inserted_ids") or [], config)
+    stored_rows = [
+        session.get(Signal, signal_id)
+        for signal_id in counters.get("stored_ids") or []
+    ]
+    stored_rows = [row for row in stored_rows if row is not None]
+    if counters["inserted"]:
+        outcome = "inserted"
+    elif counters["hidden"]:
+        outcome = "hidden"
+    elif counters["duplicates"]:
+        outcome = "duplicate"
+    else:
+        outcome = "rejected"
+    signal_details = [
+        {
+            "id": row.id,
+            "batch_id": row.batch_id,
+            "score": row.score,
+            "final_score": row.final_score,
+            "direction": row.direction,
+            "region": row.region,
+            "assets": list(row.assets or []),
+            "sectors": list(row.sectors or []),
+        }
+        for row in stored_rows
+    ]
+    return {
+        **_queue_result_metadata(
+            entry,
+            outcome,
+            reason=("; ".join(item.get("reason", "") for item in rejected) or ""),
+            batch_id=report_batch_id,
+            signal_ids=[row["id"] for row in signal_details],
+            signals=signal_details,
+            score=(
+                signal_details[0]["score"] if signal_details else scored_entry.get("score")
+            ),
+            final_score=(
+                signal_details[0]["final_score"]
+                if signal_details
+                else scored_entry.get("final_score")
+            ),
+            direction=(
+                signal_details[0]["direction"]
+                if signal_details
+                else scored_entry.get("direction") or "neutral"
+            ),
+            duplicate_of=str(scored_entry.get("duplicate_of") or ""),
+        ),
+        "received": 1,
         "scored": counters["inserted"] + counters["hidden"],
         "inserted": counters["inserted"],
         "hidden": counters["hidden"],
         "duplicates": counters["duplicates"],
         "rejected": rejected,
         "energy_credited": counters["energy_credited"],
-        "batch_id": counters["batch_id"],
-        "quota": quota,
-        "server_time": _utc_now_iso(),
+        "inserted_ids": counters.get("inserted_ids") or [],
+        "batch_id": report_batch_id,
+        "quota": _quota_payload(session, identity.user_id, config, window),
     }
 
 

@@ -322,6 +322,11 @@ class MasterMCPClient:
         offset = 0
         for batch in split_batches(items, self.batch_size):
             result = await self._call("report_signals", {"items": batch})
+            aggregate["accepted"] += int(
+                result.get("accepted", result.get("received", len(batch))) or 0
+            )
+            aggregate["queued"] += int(result.get("queued", 0) or 0)
+            aggregate["queue_ids"].extend(result.get("queue_ids") or [])
             aggregate["inserted"] += int(result.get("inserted", 0))
             aggregate["hidden"] += int(result.get("hidden", 0))
             aggregate["duplicates"] += int(result.get("duplicates", 0))
@@ -337,7 +342,8 @@ class MasterMCPClient:
             offset += len(batch)
 
         if aggregate["received"] != (
-            aggregate["inserted"]
+            aggregate["queued"]
+            + aggregate["inserted"]
             + aggregate["hidden"]
             + aggregate["duplicates"]
             + len(aggregate["rejected"])
@@ -353,6 +359,9 @@ class MasterMCPClient:
 def _empty_report() -> Dict[str, Any]:
     return {
         "received": 0,
+        "accepted": 0,
+        "queued": 0,
+        "queue_ids": [],
         "inserted": 0,
         "hidden": 0,
         "duplicates": 0,

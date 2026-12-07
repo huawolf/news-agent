@@ -37,7 +37,12 @@
         "batch_size": 200,
         "content_max_bytes": 8192,
         "path": "/api/mcp",
-        "daily_limit_per_user": 100
+        "daily_limit_per_user": 100,
+        "queue_poll_seconds": 2,
+        "queue_batch_size": 10,
+        "queue_max_attempts": 5,
+        "queue_lease_seconds": 600,
+        "queue_retry_base_seconds": 15
     },
     "mcp": {
         "server_name": "news-agent-master",

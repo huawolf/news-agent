@@ -52,7 +52,15 @@ async def run_push(config: dict) -> None:
         print(await push_digest(session, config))
 
 
-SERVICE_ACTIONS = ("install", "uninstall", "start", "stop", "restart", "status")
+SERVICE_ACTIONS = (
+    "install",
+    "uninstall",
+    "start",
+    "stop",
+    "restart",
+    "status",
+    "health",
+)
 
 
 def _safe_error(exc: Exception, database_url: str) -> str:
@@ -71,10 +79,11 @@ def _safe_error(exc: Exception, database_url: str) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="news-agent")
     parser.add_argument(
-        "command", choices=("serve", "fetch", "push", "check", "migrate", "service")
+        "command",
+        choices=("serve", "worker", "fetch", "push", "check", "migrate", "service"),
     )
-    # Only meaningful for ``service``; ``install.sh`` / ``install.ps1`` call
-    # ``service install`` then ``service restart``.
+    # Only meaningful for ``service``; installers manage both the web and
+    # worker units through ``service install`` and ``service restart``.
     parser.add_argument("action", nargs="?", choices=SERVICE_ACTIONS)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=12301, type=int)
@@ -143,6 +152,17 @@ def main() -> int:
             paths["logs"], int((config.get("log") or {}).get("retention_days", 30))
         )
         asyncio.run(run_push(config))
+    elif args.command == "worker":
+        bootstrap(config)
+        configure_logging(
+            paths["logs"], int((config.get("log") or {}).get("retention_days", 30))
+        )
+        from src.report_queue import run_report_worker
+
+        try:
+            asyncio.run(run_report_worker(config))
+        except KeyboardInterrupt:
+            pass
     else:
         print(
             {

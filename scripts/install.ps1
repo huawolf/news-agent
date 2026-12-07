@@ -79,11 +79,11 @@ Write-Host "Upgrading the database schema and importing defaults..."
 & $Uv run --no-sync python -m src.main migrate
 Assert-NativeSuccess "database upgrade"
 
-Write-Host "Installing the current-user startup task..."
+Write-Host "Installing the current-user web and report-worker tasks..."
 & $Uv run --no-sync python -m src.main service install
 Assert-NativeSuccess "service install"
 
-Write-Host "Restarting the local service..."
+Write-Host "Restarting the web and report-worker services..."
 & $Uv run --no-sync python -m src.main service restart
 Assert-NativeSuccess "service restart"
 
@@ -92,6 +92,8 @@ for ($attempt = 1; $attempt -le 30; $attempt++) {
     try {
         $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:12301/" -TimeoutSec 2
         if ($response.StatusCode -eq 200) {
+            & $Uv run --no-sync python -m src.main service health
+            Assert-NativeSuccess "service health"
             Write-Host "News Agent is ready at http://127.0.0.1:12301"
             exit 0
         }

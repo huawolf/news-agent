@@ -259,7 +259,9 @@ Feed pages are collected only by slaver. Each Feed fetch receives `since_time = 
 
 Step 12 is a pull, not a refresh: slaver never collects GitHub Trending. A cache miss leaves the section empty and logs at INFO without blocking earlier collection.
 
-Reporting follows fetch rather than push because report is data synchronization. Each cycle collects only its own new visible `slaver` signals and calls `report_signals` in batches of at most `report.batch_size` (default 200). Hidden local rows are not reported. Transport and tool errors retry; authentication failures do not. Failed signals are not queued for a later cycle. MCP sessions are reused across cycles; do not reinitialize for every batch.
+Reporting follows fetch rather than push because report is data synchronization. Each cycle collects only its own new visible `slaver` signals and calls `report_signals` in batches of at most `report.batch_size` (default 200). Hidden local rows are not reported. Transport and tool errors retry; authentication failures do not. Failed outbound requests remain local and are not backfilled automatically. MCP sessions are reused across cycles; do not reinitialize for every batch.
+
+The master MCP receiver validates each upload and writes accepted items to `report_queue`, then returns immediately with `queued` counters. The independent `news-agent worker` claims rows with a lease, then translates, deduplicates, scores, stores and pushes them one at a time. Retryable failures return the row to `pending` with exponential backoff. After `report.queue_max_attempts`, the row becomes `failed`, its error is retained in `report_queue.last_error`, and the worker continues with the next item.
 
 ### 8.3 Sync windows and cursors
 
