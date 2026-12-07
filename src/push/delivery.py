@@ -255,6 +255,7 @@ def delivery_markdown(digest: dict) -> str:
 def realtime_markdown(digest: dict) -> str:
     """Render a compact realtime message with links to the source articles."""
     items = list(digest.get("hot") or []) + list(digest.get("watchlist") or [])
+    locale = str(digest.get("locale") or "en")
     generated_at = str(digest.get("generated_at") or "")
     try:
         timestamp = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
@@ -263,17 +264,21 @@ def realtime_markdown(digest: dict) -> str:
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
     utc_stamp = timestamp.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    heading = (
-        f"热点资讯（{utc_stamp}）"
-        if str(digest.get("locale") or "") == "zh"
-        else f"Hot News ({utc_stamp})"
+    direction_labels = (
+        {"bullish": "利好", "bearish": "利空", "neutral": "中性"}
+        if locale == "zh"
+        else {"bullish": "Bullish", "bearish": "Bearish", "neutral": "Neutral"}
     )
-    lines = [heading]
-    for index, item in enumerate(items, start=1):
+    lines = [utc_stamp]
+    for item in items:
         title = str(item.get("title") or "").replace("[", "\\[").replace("]", "\\]")
         summary = " ".join(str(item.get("summary") or "").split())
         url = str(item.get("url") or "").strip()
-        line = f"{index}. {title}"
+        assets = item.get("assets") or []
+        ticker = str(assets[0]).strip() if assets else ""
+        direction = direction_labels.get(str(item.get("direction") or ""), "")
+        prefix = " ".join(value for value in (ticker, f"({direction})" if direction else "") if value)
+        line = f"{prefix + ' ' if prefix else ''}{title}"
         if summary:
             line += f" — {summary}"
         if url:
