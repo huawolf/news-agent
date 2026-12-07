@@ -39,6 +39,7 @@ dist/
 
 # Test and tool caches
 tests/
+.pytest_tmp/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

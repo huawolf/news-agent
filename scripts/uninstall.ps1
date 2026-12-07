@@ -11,4 +11,4 @@ $Uv = (Get-Command uv -ErrorAction Stop).Source
 if ($LASTEXITCODE -ne 0) {
     throw "Service uninstall failed with exit code $LASTEXITCODE."
 }
-Write-Host "News Agent service removed. User configuration and news data were kept."
+Write-Host "News Agent web and report-worker services removed. User configuration and news data were kept."

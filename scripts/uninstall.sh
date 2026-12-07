@@ -11,4 +11,4 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 uv run --no-sync python -m src.main service uninstall
-echo "News Agent service removed. User configuration and news data were kept."
+echo "News Agent web and report-worker services removed. User configuration and news data were kept."

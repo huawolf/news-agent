@@ -317,6 +317,53 @@ class ReporterScoringUsage(Base):
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
 
+class ReportQueue(Base):
+    """Durable hand-off between the MCP receiver and the report worker.
+
+    Each row is one validated report item. Identity comes from the verified
+    request and is stored separately from ``payload``, so a queued payload can
+    never choose its reporter. ``lease_until`` lets another worker recover a
+    row after a crashed process instead of leaving it in ``processing``
+    forever.
+    """
+
+    __tablename__ = "report_queue"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    queue_batch_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    available_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, default=utcnow, nullable=False
+    )
+    locked_at: Mapped[Optional[datetime]] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+    lease_until: Mapped[Optional[datetime]] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+    last_error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    result: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+
+    __table_args__ = (
+        Index("ix_report_queue_claim", "status", "available_at"),
+        Index("ix_report_queue_user_created", "user_id", "created_at"),
+        Index("ix_report_queue_batch", "queue_batch_id"),
+    )
+
+
 class UserPreference(Base):
     """Per-user display preferences keyed by the verified manai-pic user id.
 
@@ -528,6 +575,7 @@ ALL_TABLES: List[type] = [
     DedupDuplicate,
     EnergyLedger,
     UserProfile,
+    ReportQueue,
     UserDelivery,
     UserApiKey,
     UserPreference,

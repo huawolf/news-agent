@@ -247,6 +247,17 @@ def get_report_config(config: Dict) -> Dict:
             report.get("quota_timezone", DEFAULT_QUOTA_TIMEZONE)
         ).strip()
         or DEFAULT_QUOTA_TIMEZONE,
+        "queue_poll_seconds": max(
+            0.25, float(report.get("queue_poll_seconds", 2.0))
+        ),
+        "queue_batch_size": max(1, int(report.get("queue_batch_size", 10))),
+        "queue_max_attempts": max(1, int(report.get("queue_max_attempts", 5))),
+        "queue_lease_seconds": max(
+            30, int(report.get("queue_lease_seconds", 600))
+        ),
+        "queue_retry_base_seconds": max(
+            1, int(report.get("queue_retry_base_seconds", 15))
+        ),
     }
 
 

@@ -184,7 +184,7 @@ Rules:
 - `/backoffice` is a public HTML shell. Its JavaScript calls `/api/me` and reveals the console only when the verified admin allowlist matches.
 - Admin APIs do not trust a locally stored role. A verified phone or email must match `NEWS_AGENT_ADMINS` or the legacy `NEWS_AGENT_ADMIN_EMAIL`.
 - MCP validates the token during the handshake before dispatching a tool. Missing or invalid credentials fail with HTTP 401 and a JSON body, not a default identity.
-- MCP signal uploads receive the latest server batch id, with a new id generated for the first upload into an empty database.
+- MCP signal uploads are validated and written to `report_queue` before the tool returns `status: queued`. A separate worker performs translation, deduplication, scoring, persistence and realtime delivery. The persisted signal joins the latest server batch, with a new id generated for the first inserted signal.
 - MCP and master-local collection share one localization path: detect the source locale, translate into both supported locales, and generate keywords for both. The main signal row stores the configured locale and `signal_translation` stores the complementary locale.
 - The yield snapshot path is separate from signal processing. Uploads use the caller's manai-pic JWT or user API key, and the snapshot records the authenticated user id.
 

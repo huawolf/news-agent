@@ -48,7 +48,7 @@ Windows PowerShell:
 iwr -useb https://raw.githubusercontent.com/huawolf/news-agent/main/scripts/install.ps1 | iex
 ```
 
-From a clone, run `./scripts/install.sh` or `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1`. The installer creates missing `config.json` and `.env` files from the examples, installs locked dependencies, registers a per-user service, and waits for the default local slaver health check at <http://127.0.0.1:12301/api/status>.
+From a clone, run `./scripts/install.sh` or `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1`. The installer creates missing `config.json` and `.env` files from the examples, installs locked dependencies, registers the web/MCP service and the independent report worker, and waits for the default local slaver health check at <http://127.0.0.1:12301/api/status>.
 
 The installer upgrades the database before the service is registered, so the same command works on a new machine and on an existing one. To upgrade a database without reinstalling the service, run `uv run python -m src.main migrate`; it applies the pending migrations, creates the backend indexes, imports the defaults and prints the applied revision. The DSN comes from `NEWS_AGENT_DATABASE_URL` or `database.url`, so PostgreSQL and SQLite are upgraded by the same command.
 
@@ -67,7 +67,7 @@ Use `config.json` for runtime behavior. Keep secrets in `.env`; the variable nam
 | `output_language`, `content_languages`, `translation` | Primary output language, additional portal languages, and the master-only translation worker. |
 | `llm` | Scoring endpoint, model, protocol, prompts, retries, and batch limits. |
 | `delivery`, `push` | Cron push schedules, section limits, and Feishu/Discord/Telegram/custom targets. |
-| `sync`, `report`, `mcp` | Shared-pool pull window, MCP reporting limits/quotas, and server transport settings. |
+| `sync`, `report`, `mcp` | Shared-pool pull window, MCP reporting limits/queues, and server transport settings. |
 | `log` | Log retention. |
 
 Start from [config.json.example](config.json.example) and [.env.example](.env.example); the example config is complete and the environment file lists every supported secret. Never commit the active files.
@@ -98,28 +98,44 @@ uv run news-agent check
 uv run news-agent fetch
 uv run news-agent push
 uv run news-agent serve
+uv run news-agent worker
 ```
 
 `check` validates the mode, locale, and database settings, then prints the mode, the database URL with its password redacted, and the schema. It does not open a database connection or call the LLM.
 
 `serve` starts the scheduler and the local web/API service on `127.0.0.1:12301` by default. Interactive API documentation is available at <http://127.0.0.1:12301/docs>.
 
-Manage the per-user service with:
+`worker` processes durable MCP report items. The MCP endpoint validates an upload, writes it to `report_queue`, and returns `status: "queued"` immediately. The worker then performs translation, deduplication, LLM scoring, signal persistence and realtime delivery in a separate process. Failed items retry with exponential backoff and become `failed` after `report.queue_max_attempts`.
+
+Report receipts and final outcomes are written to the daily `mcp.log` and `audit.log` files under `logs/`. Each entry includes the queue id, verified user, URL, title, source, publication time, assets, processing outcome, direction, score, final score, signal ids and rejection or duplicate reason. The full exception traceback for a failed attempt is stored in `report_queue.last_error`, and the row result records whether the attempt was retried or failed.
+
+Manage the per-user web and worker services with:
 
 ```bash
 uv run news-agent service status
+uv run news-agent service health
 uv run news-agent service restart
 ```
 
-On Linux, especially a long-running EC2 instance, enable lingering so the
-per-user service survives logout and starts after reboot without an interactive
+The convenience scripts provide the same lifecycle operations:
+
+```bash
+./scripts/install.sh
+./scripts/restart.sh
+./scripts/uninstall.sh
+```
+
+On Windows, use `scripts/install.ps1`, `scripts/restart.ps1`, and `scripts/uninstall.ps1`.
+
+On Linux, especially a long-running EC2 instance, enable lingering so both
+per-user services survive logout and start after reboot without an interactive
 login:
 
 ```bash
 sudo loginctl enable-linger "$USER"
 ```
 
-Uninstall the service without removing its data with `scripts/uninstall.sh` or `scripts/uninstall.ps1`.
+Uninstall both services without removing configuration, queue history, or news data with `scripts/uninstall.sh` or `scripts/uninstall.ps1`.
 
 ### Browser dependency
 

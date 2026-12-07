@@ -21,6 +21,8 @@ ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("src.api", ("app", "web")),
     ("src.server", ("app", "web")),
     ("src.master_mcp", ("app", "mcp")),
+    ("src.report_queue", ("app", "mcp")),
+    ("src.report_worker", ("app", "mcp")),
     ("src.audit", ("app", "audit")),
 )
 
@@ -70,7 +72,7 @@ def configure_logging(log_dir: Path, retention_days: int = 30) -> logging.Logger
     cleanup_log_dirs(log_dir, retention_days)
     daily_dir = current_log_dir(log_dir)
     formatter = logging.Formatter(
-        "%(asctime)s %(levelname)-5s %(name)s %(message)s",
+        "%(asctime)s %(levelname)-5s pid=%(process)d %(name)s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     for name in LOG_NAMES:
