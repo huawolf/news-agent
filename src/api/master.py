@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional
@@ -164,7 +165,7 @@ def _watchlist_owner_for(session, identity: Optional[Identity]) -> str:
 
 
 @router.get("/api/server/signals")
-def public_signals(
+async def public_signals(
     request: Request,
     group: str = "all",
     sector: str | None = None,
@@ -196,36 +197,62 @@ def public_signals(
     config = request.app.state.config
     content_locale = resolve_locale(locale, config)
     main_locale = get_output_language(config)
-    with session_scope() as session:
-        watchlist_owner = _watchlist_owner_for(session, identity)
-        enabled_sectors = list_sectors(session, enabled_only=True)
-        allowed_names = {row.name for row in enabled_sectors}
-        if sector is not None and sector not in allowed_names:
-            raise HTTPException(status_code=400, detail="invalid sector")
-        sector_filter = sorted(allowed_names) if group == "hot" and sector is None else None
-        if group == "hot" and sector is None and not allowed_names:
-            return {"items": [], "page": page, "page_size": page_size, "has_more": False}
-        rows = recent_signals(
-            session,
-            hours=168,
-            sector=sector,
-            sectors=sector_filter,
-            regions=region_filter,
-            direction=directions,
-            min_final_score=min_score,
-            asset_symbol=asset_symbol,
-            owner=watchlist_owner if group == "watchlist" else None,
-            watchlist_only=group == "watchlist",
-            query=q,
-            limit=page_size + 1,
-            offset=(page - 1) * page_size,
-            locale=content_locale,
-            main_locale=main_locale,
-            include_content=False,
-        )
-        if group == "watchlist" and not list_watchlist(session, watchlist_owner):
-            rows = []
-        return {"items": signal_items(session, rows[:page_size], locale=content_locale, main_locale=main_locale), "page": page, "page_size": page_size, "has_more": len(rows) > page_size, "locale": content_locale, "available_locales": get_content_languages(config)}
+    def load_page() -> dict:
+        with session_scope() as session:
+            watchlist_owner = _watchlist_owner_for(session, identity)
+            enabled_sectors = list_sectors(session, enabled_only=True)
+            allowed_names = {row.name for row in enabled_sectors}
+            if sector is not None and sector not in allowed_names:
+                raise HTTPException(status_code=400, detail="invalid sector")
+            sector_filter = (
+                sorted(allowed_names)
+                if group == "hot" and sector is None
+                else None
+            )
+            if group == "hot" and sector is None and not allowed_names:
+                return {
+                    "items": [],
+                    "page": page,
+                    "page_size": page_size,
+                    "has_more": False,
+                }
+            rows = recent_signals(
+                session,
+                hours=168,
+                sector=sector,
+                sectors=sector_filter,
+                regions=region_filter,
+                direction=directions,
+                min_final_score=min_score,
+                asset_symbol=asset_symbol,
+                owner=watchlist_owner if group == "watchlist" else None,
+                watchlist_only=group == "watchlist",
+                query=q,
+                limit=page_size + 1,
+                offset=(page - 1) * page_size,
+                locale=content_locale,
+                main_locale=main_locale,
+                include_content=False,
+            )
+            if group == "watchlist" and not list_watchlist(
+                session, watchlist_owner
+            ):
+                rows = []
+            return {
+                "items": signal_items(
+                    session,
+                    rows[:page_size],
+                    locale=content_locale,
+                    main_locale=main_locale,
+                ),
+                "page": page,
+                "page_size": page_size,
+                "has_more": len(rows) > page_size,
+                "locale": content_locale,
+                "available_locales": get_content_languages(config),
+            }
+
+    return await asyncio.to_thread(load_page)
 
 
 @router.get("/api/server/watchlist-assets")

@@ -15,6 +15,7 @@ async def current_identity(request: Request) -> Identity:
                 session,
                 request.app.state.config,
                 dict(request.headers),
+                project_profile=False,
             )
             return identity
     except AuthError as exc:
@@ -40,10 +41,23 @@ async def optional_identity(request: Request) -> Optional[Identity]:
     """
     from src.auth import AuthError, extract_bearer
 
+    # Public feed requests often carry a browser login token as well. The token
+    # can narrow the personalized watchlist, but it must not make public feeds
+    # depend on the availability of the identity provider.
+    if (
+        request.url.path.endswith("/api/server/signals")
+        and request.query_params.get("group", "all") != "watchlist"
+    ):
+        return None
     if not extract_bearer(dict(request.headers)):
         return None
     try:
         with session_scope() as session:
-            return await authenticate(session, request.app.state.config, dict(request.headers))
+            return await authenticate(
+                session,
+                request.app.state.config,
+                dict(request.headers),
+                project_profile=False,
+            )
     except AuthError:
         return None
