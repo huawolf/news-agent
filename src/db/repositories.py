@@ -15,7 +15,7 @@ from sqlalchemy import Text, and_, case, cast, delete, func, or_, select, text, 
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from src.db.models import (
     AppState,
@@ -223,6 +223,7 @@ def recent_signals(
     locale: Optional[str] = None,
     main_locale: str = "en",
     order: str = "batch",
+    include_content: bool = True,
 ) -> List[Signal]:
     """List signals within a caller-selected rolling time window.
 
@@ -244,6 +245,10 @@ def recent_signals(
     """
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
     stmt = select(Signal).where(Signal.first_seen_at >= since)
+    if not include_content:
+        # Feed/list serializers do not expose the article body. Deferring it
+        # avoids transferring megabytes of unused text on every page load.
+        stmt = stmt.options(defer(Signal.content))
     stmt = _apply_signal_filters(
         stmt,
         session,
