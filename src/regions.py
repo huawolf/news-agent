@@ -16,7 +16,7 @@ EUROPE = "EU"
 
 #: Canonical order used by prompts, filters and user preferences.
 SIGNAL_REGIONS = (GLOBAL, CHINA, JAPAN, EUROPE)
-DEFAULT_USER_REGIONS = list(SIGNAL_REGIONS)
+DEFAULT_USER_REGIONS = [GLOBAL, CHINA]
 
 #: Sectors whose signals must carry a region.  The product taxonomy is fixed,
 #: so this lives in code rather than adding another mutable sector column.

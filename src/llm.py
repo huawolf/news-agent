@@ -300,6 +300,7 @@ def _entry_prompt_view(entry: Dict) -> Dict:
         "source": entry.get("source", "未知来源"),
         "published": entry.get("published", ""),
         "content": entry.get("content", "")[:1000],
+        "reported_assets": entry.get("assets") or [],
     }
 
 

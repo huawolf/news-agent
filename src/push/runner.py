@@ -24,6 +24,7 @@ from src.push.delivery import (
     build_delivery,
     delivery_markdown,
     delivery_title,
+    realtime_markdown,
     has_content,
     record_delivery,
     user_delivery_targets,
@@ -132,10 +133,8 @@ async def send_to_user_webhook(webhook_url: str, digest: dict) -> None:
             "request_timeout": 30,
         }
     )
-    await platform.send(
-        delivery_markdown(digest),
-        delivery_title(digest),
-    )
+    markdown = realtime_markdown(digest) if digest.get("trigger") == "realtime" else delivery_markdown(digest)
+    await platform.send(markdown, delivery_title(digest))
 
 
 async def deliver_to_user(
@@ -156,8 +155,11 @@ async def deliver_to_user(
         watch_assets=target["watch_assets"],
         limits=target["limits"],
         ids=ids,
+        regions=target.get("regions"),
+        directions=target.get("directions"),
         include_github=include_github,
     )
+    digest["trigger"] = trigger
     if not has_content(digest):
         _log_push(target["target_id"], trigger, digest)
         return False
@@ -234,7 +236,7 @@ async def run_shared_realtime(
             platform = create_platform(channel, section)
             if platform is None:
                 continue
-            await platform.send(delivery_markdown(digest), delivery_title(digest))
+            await platform.send(realtime_markdown(digest), delivery_title(digest))
         except Exception as exc:  # noqa: BLE001 - a channel must not stop the rest
             _log_push(target_id, "realtime", digest, error=type(exc).__name__)
             continue
