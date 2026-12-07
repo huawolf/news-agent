@@ -192,13 +192,25 @@ def project(session: Session, identity: Identity) -> None:
     )
 
 
-async def authenticate(session: Session, config: Dict, headers: Dict[str, str]) -> Identity:
-    """Verify the request token and refresh the projection in one step."""
+async def authenticate(
+    session: Session,
+    config: Dict,
+    headers: Dict[str, str],
+    *,
+    project_profile: bool = True,
+) -> Identity:
+    """Verify the request token and optionally refresh the local projection.
+
+    Read-only API calls keep the session available for callers that need it,
+    but do not write ``user_profile`` during authentication. Authentication
+    should not turn a GET request into an unrelated database row update.
+    """
     identity = await verify_token(config, extract_bearer(headers))
     from src.membership import enrich_membership
 
     identity = enrich_membership(identity, config)
-    project(session, identity)
+    if project_profile:
+        project(session, identity)
     return identity
 
 

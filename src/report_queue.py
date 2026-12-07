@@ -202,8 +202,12 @@ def fail_report_job(job: ReportJob, error: str, config: Dict[str, Any]) -> Dict[
 async def process_available_reports(
     config: Dict[str, Any], limit: int | None = None
 ) -> List[Dict[str, Any]]:
-    """Process one bounded queue claim sequentially and isolate row failures."""
-    from src.auth import Identity, project
+    """Process one bounded queue claim sequentially and isolate row failures.
+
+    Claiming, processing and completion keep separate transaction boundaries.
+    The processing function itself opens only short transactions around its
+    database reads and writes, never around translation or LLM calls.
+    """
     from src.master_mcp import process_report_entry
 
     report = get_report_config(config)
@@ -221,11 +225,7 @@ async def process_available_reports(
             _payload_log(job.payload),
         )
         try:
-            with session_scope() as session:
-                project(session, Identity(user_id=job.user_id))
-                result = await process_report_entry(
-                    session, config, job.user_id, job.payload
-                )
+            result = await process_report_entry(config, job.user_id, job.payload)
             completed_at = datetime.now(timezone.utc).isoformat()
             result = {
                 **result,

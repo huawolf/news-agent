@@ -157,7 +157,12 @@ def _uninstall_windows() -> str:
 
 def _uninstall_linux() -> str:
     units = [f"{SERVICE_NAME}.service", f"{WORKER_SERVICE_NAME}.service"]
-    subprocess.run(["systemctl", "--user", "disable", "--now", *units], check=False)
+    subprocess.run(["systemctl", "--user", "disable", *units], check=False)
+    # The worker can be inside a long LLM request. Queue the stop and let
+    # systemd enforce TimeoutStopSec asynchronously so uninstall exits promptly.
+    subprocess.run(
+        ["systemctl", "--user", "stop", "--no-block", *units], check=False
+    )
     directory = Path.home() / ".config" / "systemd" / "user"
     for unit in units:
         (directory / unit).unlink(missing_ok=True)

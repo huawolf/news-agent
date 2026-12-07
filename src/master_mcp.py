@@ -555,7 +555,6 @@ async def upsert_yield_pools(
 async def score_reported(
     entries: List[Dict],
     config: Dict,
-    session: Session,
 ) -> tuple[List[Dict], set[str]]:
     """Re-score on master and mark entries omitted by the model as duplicates.
 
@@ -570,13 +569,17 @@ async def score_reported(
     if not entries:
         return [], set()
 
-    sectors = enabled_sector_specs(session)
-    if not sectors:
-        raise RuntimeError("no enabled sector in the sector table; run the seed first")
-
-    duplicate_titles = recent_titles_for_dedup(
-        session, min_final_score=80.0, limit=100
-    ) if entries else []
+    # Load the small prompt context in one short transaction. The LLM call must
+    # not keep that transaction, or any row locks it acquired, open.
+    with session_scope() as session:
+        sectors = enabled_sector_specs(session)
+        if not sectors:
+            raise RuntimeError(
+                "no enabled sector in the sector table; run the seed first"
+            )
+        duplicate_titles = recent_titles_for_dedup(
+            session, min_final_score=80.0, limit=100
+        )
     scored, errors = await score_batch(
         entries, config.get("llm") or {}, sectors, duplicate_titles
     )
@@ -993,12 +996,15 @@ def _queue_entry_payload(entry: Dict) -> Dict:
 
 
 async def process_report_entry(
-    session: Session,
     config: Dict,
     user_id: str,
     entry: Dict,
 ) -> Dict[str, Any]:
-    """Translate, deduplicate, score, store and push one queued report item."""
+    """Translate, deduplicate, score, store and push one queued report item.
+
+    Database work is limited to short transactions. Translation and LLM calls
+    run without a session, so slow external responses cannot retain row locks.
+    """
     identity = Identity(user_id=str(user_id))
     entry = _queue_entry_payload(entry)
     report_index = int(entry.pop("__report_index", 0) or 0)
@@ -1011,7 +1017,11 @@ async def process_report_entry(
     )
     if prepared is None:
         raise ValueError("invalid_url")
-    if apply_url_duplicate(session, prepared):
+    with session_scope() as session:
+        url_duplicate = apply_url_duplicate(session, prepared)
+        quota = _quota_payload(session, identity.user_id, config, window)
+
+    if url_duplicate:
         return {
             **_queue_result_metadata(
                 entry,
@@ -1029,17 +1039,10 @@ async def process_report_entry(
             "energy_credited": 0,
             "inserted_ids": [],
             "batch_id": "",
-            "quota": _quota_payload(session, identity.user_id, config, window),
+            "quota": quota,
         }
 
-    reserved = reserve_scoring_slots(
-        session,
-        identity.user_id,
-        window.usage_date,
-        report_config["daily_limit_per_user"],
-        1,
-    )
-    if not reserved:
+    if quota["remaining"] <= 0:
         rejected.append(
             _reject(
                 report_index,
@@ -1062,7 +1065,7 @@ async def process_report_entry(
             "energy_credited": 0,
             "inserted_ids": [],
             "batch_id": "",
-            "quota": _quota_payload(session, identity.user_id, config, window),
+            "quota": quota,
         }
 
     translated = await translate_reported([entry], config)
@@ -1103,25 +1106,30 @@ async def process_report_entry(
     )
     if prepared is None:
         raise ValueError("invalid_url")
-    duplicate = False
-    nested = session.begin_nested()
-    with nested:
+    with session_scope() as session:
         duplicate, dedup_decision = await apply_dedup(session, config, prepared)
+        dedup_match_level = dedup_decision.match_level
+        dedup_decided_by = dedup_decision.decided_by
+        dedup_bm25_score = dedup_decision.bm25_score
+        dedup_confidence = dedup_decision.confidence
+        dedup_reason = dedup_decision.reason
+        dedup_duplicate_of = (
+            dedup_decision.matched_signal.id
+            if dedup_decision.matched_signal is not None
+            else ""
+        )
+        quota = _quota_payload(session, identity.user_id, config, window)
     if duplicate:
         return {
             **_queue_result_metadata(
                 entry,
                 "duplicate",
-                match_level=dedup_decision.match_level,
-                decided_by=dedup_decision.decided_by,
-                duplicate_of=(
-                    dedup_decision.matched_signal.id
-                    if dedup_decision.matched_signal is not None
-                    else ""
-                ),
-                bm25_score=dedup_decision.bm25_score,
-                confidence=dedup_decision.confidence,
-                reason=dedup_decision.reason,
+                match_level=dedup_match_level,
+                decided_by=dedup_decided_by,
+                duplicate_of=dedup_duplicate_of,
+                bm25_score=dedup_bm25_score,
+                confidence=dedup_confidence,
+                reason=dedup_reason,
             ),
             "received": 1,
             "scored": 0,
@@ -1132,10 +1140,10 @@ async def process_report_entry(
             "energy_credited": 0,
             "inserted_ids": [],
             "batch_id": "",
-            "quota": _quota_payload(session, identity.user_id, config, window),
+            "quota": quota,
         }
 
-    scored, historical_ids = await score_reported([entry], config, session)
+    scored, historical_ids = await score_reported([entry], config)
     if not scored:
         raise RuntimeError("scoring returned no item")
     scored_entry = scored[0]
@@ -1150,6 +1158,33 @@ async def process_report_entry(
         duplicate_reason = "scoring model omitted the item as a duplicate"
         if scored_entry.get("is_duplicate"):
             duplicate_reason = "scoring model identified an existing duplicate"
+        with session_scope() as session:
+            reserved = reserve_scoring_slots(
+                session,
+                identity.user_id,
+                window.usage_date,
+                report_config["daily_limit_per_user"],
+                1,
+            )
+            quota = _quota_payload(session, identity.user_id, config, window)
+        if not reserved:
+            return {
+                **_queue_result_metadata(
+                    entry,
+                    "rejected",
+                    reason="quota_exceeded: daily scoring limit",
+                ),
+                "received": 1,
+                "scored": 0,
+                "inserted": 0,
+                "hidden": 0,
+                "duplicates": 0,
+                "rejected": rejected,
+                "energy_credited": 0,
+                "inserted_ids": [],
+                "batch_id": "",
+                "quota": quota,
+            }
         return {
             **_queue_result_metadata(
                 entry,
@@ -1168,33 +1203,65 @@ async def process_report_entry(
             "energy_credited": 0,
             "inserted_ids": [],
             "batch_id": "",
-            "quota": _quota_payload(session, identity.user_id, config, window),
+            "quota": quota,
         }
 
     hidden, stored_score = classify_scored_entry(scored_entry)
     scored_entry["score"] = stored_score
     scored_entry["_hidden"] = hidden
-    report_batch_id = session.scalar(
-        select(Signal.batch_id).order_by(Signal.batch_id.desc()).limit(1)
-    )
-    if not report_batch_id:
-        now = datetime.now(timezone.utc)
-        report_batch_id = f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid.uuid4().hex}"
-    counters = await store_reported(
-        session,
-        config,
-        [(report_index, scored_entry)],
-        identity,
-        rejected=rejected,
-        batch_id=report_batch_id,
-    )
-    counters["batch_id"] = report_batch_id
+    with session_scope() as session:
+        reserved = reserve_scoring_slots(
+            session,
+            identity.user_id,
+            window.usage_date,
+            report_config["daily_limit_per_user"],
+            1,
+        )
+        if not reserved:
+            quota = _quota_payload(session, identity.user_id, config, window)
+            return {
+                **_queue_result_metadata(
+                    entry,
+                    "rejected",
+                    reason="quota_exceeded: daily scoring limit",
+                ),
+                "received": 1,
+                "scored": 0,
+                "inserted": 0,
+                "hidden": 0,
+                "duplicates": 0,
+                "rejected": rejected,
+                "energy_credited": 0,
+                "inserted_ids": [],
+                "batch_id": "",
+                "quota": quota,
+            }
+
+        report_batch_id = session.scalar(
+            select(Signal.batch_id).order_by(Signal.batch_id.desc()).limit(1)
+        )
+        if not report_batch_id:
+            now = datetime.now(timezone.utc)
+            report_batch_id = (
+                f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid.uuid4().hex}"
+            )
+        counters = await store_reported(
+            session,
+            config,
+            [(report_index, scored_entry)],
+            identity,
+            rejected=rejected,
+            batch_id=report_batch_id,
+        )
+        counters["batch_id"] = report_batch_id
+        stored_rows = [
+            session.get(Signal, signal_id)
+            for signal_id in counters.get("stored_ids") or []
+        ]
+        stored_rows = [row for row in stored_rows if row is not None]
+        quota = _quota_payload(session, identity.user_id, config, window)
+
     await _realtime_push(counters.get("inserted_ids") or [], config)
-    stored_rows = [
-        session.get(Signal, signal_id)
-        for signal_id in counters.get("stored_ids") or []
-    ]
-    stored_rows = [row for row in stored_rows if row is not None]
     if counters["inserted"]:
         outcome = "inserted"
     elif counters["hidden"]:
@@ -1248,7 +1315,7 @@ async def process_report_entry(
         "energy_credited": counters["energy_credited"],
         "inserted_ids": counters.get("inserted_ids") or [],
         "batch_id": report_batch_id,
-        "quota": _quota_payload(session, identity.user_id, config, window),
+        "quota": quota,
     }
 
 
