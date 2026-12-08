@@ -297,7 +297,6 @@ def recent_signals(
     else:
         stmt = stmt.order_by(
             Signal.batch_id.desc(),
-            Signal.final_score.desc(),
             Signal.first_seen_at.desc(),
             Signal.id.desc(),
         )
