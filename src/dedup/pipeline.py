@@ -25,7 +25,7 @@ from src.db.repositories import (
     window_documents,
 )
 from src.db.session import refresh_sqlite_fts
-from src.dedup.bm25 import BM25Params, Document, rank
+from src.dedup.bm25 import BM25Params, CorpusStats, Document, build_stats, rank
 from src.dedup.tokenizer import dedup_query_tokens
 from src.dedup.urls import canonical_url, is_valid_url, url_hash
 
@@ -70,11 +70,27 @@ def _bm25_params(config: Dict) -> BM25Params:
     )
 
 
+def build_corpus_stats(
+    session: Session,
+    config: Dict,
+    corpus_limit: int = 2000,
+) -> CorpusStats:
+    """Load the BM25 window once and retain only corpus-level statistics."""
+    dedup = get_dedup_config(config)
+    since = datetime.now(timezone.utc) - timedelta(hours=dedup["window_hours"])
+    documents = [
+        _to_document(row)
+        for row in window_documents(session, since, limit=corpus_limit)
+    ]
+    return build_stats(documents)
+
+
 def check_candidate(
     session: Session,
     config: Dict,
     candidate: Dict,
     corpus_limit: int = 2000,
+    corpus_stats: Optional[CorpusStats] = None,
 ) -> DedupDecision:
     """Decide whether ``candidate`` duplicates an existing signal.
 
@@ -117,7 +133,13 @@ def check_candidate(
     # idf must come from the whole window, not from the recalled handful: a term
     # missing from every other document carries no information, and scoring a
     # subset against its own statistics would push every score towards zero.
-    corpus = [_to_document(row) for row in window_documents(session, since, limit=corpus_limit)]
+    if corpus_stats is None:
+        corpus_stats = build_stats(
+            [
+                _to_document(row)
+                for row in window_documents(session, since, limit=corpus_limit)
+            ]
+        )
 
     ranked: List[Tuple[Document, float]] = rank(
         [_to_document(row) for row in recalled],
@@ -127,18 +149,18 @@ def check_candidate(
         same_source=candidate.get("source_name", ""),
         same_source_bonus=dedup["same_source_bonus"],
         top_k=dedup["top_k"],
-        corpus=corpus,
+        stats=corpus_stats,
     )
     if not ranked:
         return DedupDecision(is_duplicate=False)
 
     top_doc, top_score = ranked[0]
-    by_id = {row.id: row for row in recalled}
-    top_signal = by_id[top_doc.id]
-
     if top_score < dedup["bm25_low_threshold"]:
         return DedupDecision(is_duplicate=False, bm25_score=top_score)
     if top_score >= dedup["bm25_high_threshold"]:
+        top_signal = session.get(Signal, top_doc.id)
+        if top_signal is None:
+            return DedupDecision(is_duplicate=False, bm25_score=top_score)
         return DedupDecision(
             is_duplicate=True,
             match_level=MATCH_BM25,
@@ -164,8 +186,9 @@ async def check(
     config: Dict,
     candidate: Dict,
     corpus_limit: int = 2000,
+    corpus_stats: Optional[CorpusStats] = None,
 ) -> DedupDecision:
-    return check_candidate(session, config, candidate, corpus_limit)
+    return check_candidate(session, config, candidate, corpus_limit, corpus_stats)
 
 
 def apply_url_duplicate(session: Session, candidate: Dict) -> bool:
@@ -207,6 +230,7 @@ def apply_candidate(
     session: Session,
     config: Dict,
     candidate: Dict,
+    corpus_stats: Optional[CorpusStats] = None,
 ) -> Tuple[bool, DedupDecision]:
     """Run dedup and archive any duplicate.
 
@@ -215,7 +239,12 @@ def apply_candidate(
     Only URL-level hits merge the candidate URL into the survivor's source
     list; a BM25 hit is probabilistic and must never bury the candidate.
     """
-    decision = check_candidate(session, config, candidate)
+    decision = check_candidate(
+        session,
+        config,
+        candidate,
+        corpus_stats=corpus_stats,
+    )
     if not decision.is_duplicate or decision.matched_signal is None:
         return False, decision
 
@@ -253,8 +282,9 @@ async def apply(
     session: Session,
     config: Dict,
     candidate: Dict,
+    corpus_stats: Optional[CorpusStats] = None,
 ) -> Tuple[bool, DedupDecision]:
-    return apply_candidate(session, config, candidate)
+    return apply_candidate(session, config, candidate, corpus_stats)
 
 
 def prepare_candidate(item: Dict) -> Optional[Dict]:

@@ -41,7 +41,7 @@ from src.db.repositories import (
 )
 from src.db.session import refresh_sqlite_fts
 from src.dedup.pipeline import apply as apply_dedup
-from src.dedup.pipeline import prepare_candidate
+from src.dedup.pipeline import build_corpus_stats, prepare_candidate
 from src.dedup.urls import is_valid_url
 from src.fetcher import STATUS_OK, fetch_all_sources, persist_outcomes
 from src.llm import SCORED_FLAG, score_batch
@@ -267,13 +267,19 @@ async def run_fetch_cycle(
         )
 
     unique_entries: List[Dict] = []
+    pre_scoring_corpus = build_corpus_stats(session, config)
     for entry in entries:
         actual_url = entry.get("link") or ""
         candidate = {**entry, "url": actual_url}
         prepared = prepare_candidate(candidate)
         if prepared is None:
             continue
-        is_duplicate, _decision = await apply_dedup(session, config, prepared)
+        is_duplicate, _decision = await apply_dedup(
+            session,
+            config,
+            prepared,
+            corpus_stats=pre_scoring_corpus,
+        )
         if is_duplicate:
             report.duplicates += 1
             continue
