@@ -62,7 +62,7 @@ Use `config.json` for runtime behavior. Keep secrets in `.env`; the variable nam
 |---|---|
 | `mode`, `server_url` | Select `master` or `slaver`. The example connects to `https://vaneworker.com/news`; set `server_url` to an empty string for a fully local slaver. |
 | `database`, `auth` | Database DSN/schema and manai-pic identity settings. A connected slaver uses `auth.main_url` for login; a standalone slaver does not. |
-| `schedule`, `fetch`, `filter` | Fetch cadence, concurrency/timeouts, and storage-age/score floors. |
+| `schedule`, `fetch`, `filter` | Fetch enablement/cadence, concurrency/timeouts, and storage-age/score floors. |
 | `tokenizer` | Optional jieba user dictionary and extra stopwords. URL/BM25 deduplication and ranking weights are internal defaults. |
 | `output_language`, `content_languages`, `translation` | Primary output language, additional portal languages, and the master-only translation worker. |
 | `llm` | Scoring endpoint, model, protocol, prompts, retries, and batch limits. |

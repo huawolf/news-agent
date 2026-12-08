@@ -15,6 +15,7 @@
         "membership_database_url": ""
     },
     "schedule": {
+        "fetch_enabled": true,
         "fetch_interval_minutes": 60
     },
     "filter": {

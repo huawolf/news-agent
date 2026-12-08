@@ -159,6 +159,7 @@ def rank(
     same_source_bonus: float = 0.0,
     top_k: int = 10,
     corpus: Optional[Sequence[Document]] = None,
+    stats: Optional[CorpusStats] = None,
 ) -> List[tuple]:
     """Return ``(doc, score)`` pairs sorted by descending score.
 
@@ -167,11 +168,13 @@ def rank(
     returns a handful of rows, and idf computed over a handful of rows collapses
     towards zero, which would make any configured threshold unreachable. Callers
     that score a recalled subset must pass the window corpus explicitly.
+    ``stats`` avoids rebuilding those statistics when a caller already has an
+    immutable corpus snapshot for the current dedup phase.
     """
     if not query_tokens or not documents:
         return []
 
-    stats = build_stats(corpus if corpus is not None else documents)
+    stats = stats or build_stats(corpus if corpus is not None else documents)
     scored = []
     for doc in documents:
         value = score_document(doc, query_tokens, stats, title_weight, params)

@@ -6,7 +6,7 @@
 
 ### 7.1 Master fetch cycle
 
-Master and slaver share the fetch cadence (`schedule.fetch_interval_minutes`, default 60 minutes) and pipeline shape, differing only in source scope. Master explicitly skips `kind = feed`; it collects enabled RSS and the remaining built-in adapters.
+Master and slaver share the fetch cadence (`schedule.fetch_interval_minutes`, default 60 minutes) and pipeline shape, differing only in source scope. `schedule.fetch_enabled` can pause the scheduled fetch while keeping manual fetch available; it defaults to true, and `fetch_interval_minutes = 0` is not a disable switch. Master explicitly skips `kind = feed`; it collects enabled RSS and the remaining built-in adapters.
 
 ```text
 all enabled RSS
@@ -86,7 +86,7 @@ Deduplication is a reusable component shared by local collection and master repo
 
 **Level 1: URL, only when present.** Normalize the URL by removing `utm_*`, `spm`, `from`, `ref`, fragments, and trailing slashes, then check `signal.url` and `signal.source_urls`. A match is a duplicate and is discarded without consuming energy. URL-less signals skip this level.
 
-**Level 2: BM25.** Recall candidates from `title_search` and `content_search`, rank them with application-level BM25, and take the top 10.
+**Level 2: BM25.** Recall candidates from `title_search` and `content_search`, rank them with application-level BM25, and take the top 10. Recall and corpus queries fetch only the identifier, URL, source name, and tokenized search columns. The immutable pre-scoring phase reuses one corpus statistics snapshot across its candidates; the post-scoring phase loads the current window for every candidate so signals inserted or reported concurrently remain visible and same-batch duplicates are still suppressed.
 
 - No candidate or a top score below the low threshold: unique, continue.
 - Top score at or above the high threshold: duplicate, archive only.
@@ -223,7 +223,7 @@ Fetch, push, and conditional translation work all run on the existing APSchedule
 
 | Trigger | Default | Action |
 |---|---|---|
-| Fetch | `schedule.fetch_interval_minutes`, 60 | Pull, collect, deduplicate, score, persist, report. |
+| Fetch | `schedule.fetch_enabled` plus `schedule.fetch_interval_minutes`, 60 | Pull, collect, deduplicate, score, persist, report. A false fetch switch removes the scheduled job. |
 | Push | `delivery.schedules` cron; sample at 09:00 and 17:00 daily | Read the local database and deliver to the shared channels. Never collects or reports. |
 | User push | Every minute; each user's own weekday and `HH:MM` plan | Deliver to the users whose plan is due, in their own timezone. |
 | Translation | `translation.interval_minutes`, 10 | Master only, and only when `content_languages` contains a locale other than the main locale. Retries pending and failed translations. |

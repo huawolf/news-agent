@@ -74,22 +74,26 @@ def new_id() -> str:
 
 def get_signal_by_url(session: Session, canonical: str, url_hash: str) -> Optional[Signal]:
     """Level-1 lookup: both the canonical ``url`` and merged ``source_urls``."""
-    row = session.scalar(
-        select(Signal).where(
+    signal_id = session.scalar(
+        select(Signal.id).where(
             or_(Signal.url == canonical, Signal.url_hash == url_hash)
         )
     )
-    if row is not None:
-        return row
+    if signal_id is not None:
+        return session.get(Signal, signal_id)
 
     # source_urls is a JSON list; scan the recent window rather than relying on
-    # a backend-specific JSON containment operator.
-    candidates = session.scalars(
-        select(Signal).where(Signal.source_urls != []).order_by(Signal.first_seen_at.desc()).limit(2000)
+    # a backend-specific JSON containment operator. Select only the identifier
+    # and JSON list so this fallback does not hydrate thousands of full bodies.
+    candidates = session.execute(
+        select(Signal.id, Signal.source_urls)
+        .where(Signal.source_urls != [])
+        .order_by(Signal.first_seen_at.desc())
+        .limit(2000)
     )
-    for signal in candidates:
-        if canonical in (signal.source_urls or []):
-            return signal
+    for candidate_id, source_urls in candidates:
+        if canonical in (source_urls or []):
+            return session.get(Signal, candidate_id)
     return None
 
 
@@ -567,7 +571,7 @@ def recall_candidates(
     tokens: Sequence[str],
     since: datetime,
     limit: int = 200,
-) -> List[Signal]:
+) -> List[Any]:
     """Backend specific candidate recall for the BM25 stage.
 
     Only recalls; the ranking itself is computed by :mod:`src.dedup.bm25`, so both
@@ -583,7 +587,13 @@ def recall_candidates(
             for t in tokens
         ]
         stmt = (
-            select(Signal)
+            select(
+                Signal.id,
+                Signal.title_search,
+                Signal.content_search,
+                Signal.source_name,
+                Signal.url,
+            )
             .where(
                 Signal.first_seen_at >= since,
                 Signal.score >= VISIBLE_SCORE_FLOOR,
@@ -592,7 +602,7 @@ def recall_candidates(
             .order_by(Signal.first_seen_at.desc())
             .limit(limit)
         )
-        return list(session.scalars(stmt))
+        return list(session.execute(stmt).all())
 
     match_expr = " OR ".join(f'"{t}"' for t in tokens)
     try:
@@ -606,7 +616,13 @@ def recall_candidates(
     if not hashes:
         return []
     stmt = (
-        select(Signal)
+        select(
+            Signal.id,
+            Signal.title_search,
+            Signal.content_search,
+            Signal.source_name,
+            Signal.url,
+        )
         .where(
             Signal.url_hash.in_(hashes),
             Signal.first_seen_at >= since,
@@ -615,14 +631,14 @@ def recall_candidates(
         .order_by(Signal.first_seen_at.desc())
         .limit(limit)
     )
-    return list(session.scalars(stmt))
+    return list(session.execute(stmt).all())
 
 
 def window_documents(
     session: Session,
     since: datetime,
     limit: int = 2000,
-) -> List[Signal]:
+) -> List[Any]:
     """Every signal inside the dedup window, used for BM25 corpus statistics.
 
     Only the pre-tokenised columns are needed; idf and the average field lengths
@@ -630,7 +646,13 @@ def window_documents(
     its own statistics collapses every score.
     """
     stmt = (
-        select(Signal)
+        select(
+            Signal.id,
+            Signal.title_search,
+            Signal.content_search,
+            Signal.source_name,
+            Signal.url,
+        )
         .where(
             Signal.first_seen_at >= since,
             Signal.score >= VISIBLE_SCORE_FLOOR,
@@ -638,7 +660,7 @@ def window_documents(
         .order_by(Signal.first_seen_at.desc())
         .limit(limit)
     )
-    return list(session.scalars(stmt))
+    return list(session.execute(stmt).all())
 
 
 def signals_in_window(session: Session, hours: int) -> List[Signal]:

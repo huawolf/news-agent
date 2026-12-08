@@ -215,17 +215,22 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
             if not scheduler.running:
                 return
             schedule_config = app.state.config.get("schedule") or {}
-            interval = int(schedule_config.get("fetch_interval_minutes", 60))
-            scheduler.add_job(
-                fetch_job,
-                "interval",
-                minutes=max(1, interval),
-                id="fetch",
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-                misfire_grace_time=300,
-            )
+            if schedule_config.get("fetch_enabled", True):
+                interval = int(schedule_config.get("fetch_interval_minutes", 60))
+                scheduler.add_job(
+                    fetch_job,
+                    "interval",
+                    minutes=max(1, interval),
+                    id="fetch",
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=300,
+                )
+            else:
+                fetch_job_ref = scheduler.get_job("fetch")
+                if fetch_job_ref is not None:
+                    fetch_job_ref.remove()
             for job in scheduler.get_jobs():
                 if job.id.startswith("push:"):
                     job.remove()
