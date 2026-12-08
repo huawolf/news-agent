@@ -22,7 +22,7 @@ The anonymous read-only portal is served at `/news/`.
 - Source links follow the title and render from `source_urls` as original-source links, potentially multiple. The footer shows a localized region badge only when `region` is set, followed by sector names. Assets are not repeated in the footer.
 - The reporter profile opens from `#reporter=<user_id>` and provides refresh-safe navigation. It shows scored total, displayable total, high-score count, overall rate, last-10 rate, and complete public history.
 
-The portal is personalized for a signed-in user. The request carries the same-origin manai-pic token, and the Following tab then shows the assets that user curated; an anonymous visitor, or a user without a personal list, sees the shared `public` list. The backoffice link is shown only to an administrator; every other user sees a gear button in the account menu instead.
+The portal is personalized for a signed-in user. The request carries the same-origin manai-pic token, and the Following tab then shows the assets that user curated; an anonymous visitor, or a user without a personal list, sees the shared `public` list. On master, the backoffice link is created only when `/api/me` returns the boolean `is_admin: true`; a non-admin account has no backoffice link in the page. Every other user sees a gear button in the account menu instead. Master invite links carry `ivcode` plus the current portal path in `redirect`, so a recipient returns to that portal after signing in.
 
 ### 11.2 User settings
 
