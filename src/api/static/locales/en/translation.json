@@ -1,5 +1,8 @@
 {
   "title": "Investment Signals",
+  "calendar": "Financial Calendar",
+  "calendarEmpty": "No future events yet.",
+  "calendarFail": "Could not load the financial calendar.",
   "hot": "Trending",
   "watch": "Following",
   "watchAssets": "Followed assets",

@@ -29,6 +29,7 @@ Section numbers are preserved from the original architecture contract so existin
 
 - **Master/slaver separation:** one cloud master and many local slavers. A slaver can connect to the master through `server_url` or run fully locally.
 - **Investment signals:** every signal can carry sectors, related assets, and a bullish/bearish/neutral direction in addition to relevance scores.
+- **Financial Calendar:** a local daily Grok job mines dated future catalysts into the regular signal table with `signal_type = future`. These rows skip the second translation and scoring calls, then use the normal deduplication, search, display and delivery paths.
 - **Public portal:** one page provides two top-level channels, Investment Signals and Yield. Investment Signals contains Hot, Following, and GitHub Trending views with sector, region, direction, score, and text filters; the API also supports `group=all`. Yield renders a separate opportunity table.
 - **Administration:** the master exposes a backoffice shell and admin-protected APIs. The web console currently manages LLM, RSS sources, watchlists, preferences, delivery, and scheduling. Sectors, users, deduplication records, energy, and sync state are available through backend APIs but are not yet rendered as dedicated pages.
 - **Multi-user delivery:** collection is shared, delivery is personalized. Each user has their own Feishu webhook, their own followed assets, their own push schedule and their own realtime/scheduled switches, all edited on a user settings page. The instance's own Telegram and Feishu channels keep their shared behaviour and are configured in the backoffice through realtime and scheduled switches. The backoffice derives each channel's internal `enabled` flag from those switches.
@@ -160,6 +161,7 @@ Use `handle_path`, not `handle` or a bare `reverse_proxy`: the application expec
 | `/news` | - | 308 redirect to `/news/`. |
 | `/news/` | `/` | Portal HTML. |
 | `/news/api/server/signals` | `/api/server/signals` | Anonymous signal browsing. |
+| `/news/api/server/future-signals` | `/api/server/future-signals` | Anonymous Financial Calendar view. |
 | `/news/api/server/yields` | `/api/server/yields` | Anonymous yield snapshot. |
 | `/news/api/sync/signals` | `/api/sync/signals` | Time-window sync with JWT and a 24-hour cap. |
 | `/news/api/mcp` | `/api/mcp` | MCP Streamable HTTP reporting. |

@@ -21,6 +21,7 @@ from src.api.ui import backoffice, portal, slaver_console, user_settings
 from src.app_logging import configure_logging
 from src.config import get_mode, load_config
 from src.config import get_translation_config
+from src.config import get_future_signals_config
 from src.db.bootstrap import bootstrap, resolve_owner
 from src.db.session import dispose_engine
 from src.db.session import session_scope
@@ -202,6 +203,42 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
             finally:
                 lock.release()
 
+        async def future_signals_job() -> None:
+            settings = get_future_signals_config(app.state.config)
+            if not settings["enabled"] or not settings["assets"]:
+                return
+            lock = app.state.future_signals_lock
+            if lock.locked():
+                return
+            await lock.acquire()
+            try:
+                from src.future_signals import run_future_signal_cycle
+                from src.push.runner import run_realtime_delivery, submit_delivery
+
+                with session_scope() as session:
+                    owner = resolve_owner(session, app.state.config)
+                    report = await run_future_signal_cycle(
+                        session,
+                        app.state.config,
+                        owner=owner,
+                        is_master=get_mode(app.state.config) == "master",
+                    )
+                if report.inserted_ids:
+                    async def job() -> None:
+                        with session_scope() as session:
+                            await run_realtime_delivery(
+                                session,
+                                app.state.config,
+                                signal_ids=report.inserted_ids,
+                            )
+
+                    if not submit_delivery(job):
+                        await job()
+            except Exception:  # noqa: BLE001 - preserve the service process
+                logger.exception("scheduled future-signal cycle failed")
+            finally:
+                lock.release()
+
         def apply_schedule() -> None:
             """(Re)build the fetch and push jobs from the current config.
 
@@ -270,6 +307,28 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                         misfire_grace_time=300,
                     )
 
+            future_signals = get_future_signals_config(app.state.config)
+            if future_signals["enabled"] and future_signals["assets"]:
+                try:
+                    future_timezone = ZoneInfo(future_signals["timezone"])
+                except Exception:
+                    future_timezone = ZoneInfo("UTC")
+                scheduler.add_job(
+                    future_signals_job,
+                    CronTrigger.from_crontab(
+                        future_signals["cron"], timezone=future_timezone
+                    ),
+                    id="future_signals",
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=1800,
+                )
+            else:
+                existing_job = scheduler.get_job("future_signals")
+                if existing_job is not None:
+                    existing_job.remove()
+
         translation_settings = get_translation_config(app.state.config)
         if translation_settings["enabled"]:
             scheduler.add_job(
@@ -308,6 +367,7 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
     app.state.config = runtime_config
     app.state.fetch_lock = asyncio.Lock()
     app.state.translation_lock = asyncio.Lock()
+    app.state.future_signals_lock = asyncio.Lock()
     app.state.fetch_state = {"status": "idle", "started_at": None, "report": None}
     app.mount(
         "/static",

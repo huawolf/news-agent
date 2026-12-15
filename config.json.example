@@ -79,6 +79,24 @@
         "batch_size": 10,
         "interval_minutes": 10
     },
+    "future_signals": {
+        "enabled": true,
+        "model": "grok-4.3",
+        "baseUrl": "https://api.x.ai/v1",
+        "apiKeyName": "XAI_API_KEY",
+        "prompt": "prompts/future_signals.md",
+        "cron": "0 6 * * *",
+        "timezone": "Asia/Shanghai",
+        "lookahead_days": 14,
+        "max_events_per_asset": 5,
+        "max_concurrent_requests": 1,
+        "request_timeout": 120,
+        "max_retries": 2,
+        "assets": [
+            {"asset_area": "GLOBAL", "asset": "ANT", "sectors": ["加密货币"]},
+            {"asset_area": "GLOBAL", "asset": "NVDA", "sectors": ["股票"]}
+        ]
+    },
     "delivery": {
         "timezone": "Asia/Shanghai",
         "schedules": [

@@ -23,6 +23,7 @@ Whether a slaver connects to a master is a configuration detail, not a third mod
 - Translate display fields for bilingual portals while keeping `assets` and `sectors` stable.
 - Sync the shared signal pool between master and connected slavers; report through Streamable HTTP MCP.
 - Show reporter aliases and reputation (overall and last-10 high-score rates) with complete public history; keep `score < 60` rows hidden and cap each reporter at 100 LLM-scored items per day.
+- Mine dated future catalysts locally with `grok-4.3` and web search, store bilingual signals with score 100, and show them in a Financial Calendar channel while reusing normal search, display and delivery.
 - Browse the public portal, manage sources and preferences, and operate a loopback-only local console.
 
 ## Requirements
@@ -66,6 +67,7 @@ Use `config.json` for runtime behavior. Keep secrets in `.env`; the variable nam
 | `tokenizer` | Optional jieba user dictionary and extra stopwords. URL/BM25 deduplication and ranking weights are internal defaults. |
 | `output_language`, `content_languages`, `translation` | Primary output language, additional portal languages, and the master-only translation worker. |
 | `llm` | Scoring endpoint, model, protocol, prompts, retries, and batch limits. |
+| `future_signals` | Local daily Grok future-signal job, timezone/cron, lookahead window, and configured asset-area, asset and sector mappings to scan. |
 | `delivery`, `push` | Cron push schedules, section limits, and Feishu/Discord/Telegram/custom targets. |
 | `sync`, `report`, `mcp` | Shared-pool pull window, MCP reporting limits/queues, and server transport settings. |
 | `log` | Log retention. |
@@ -80,6 +82,7 @@ Start from [config.json.example](config.json.example) and [.env.example](.env.ex
 | `NEWS_AGENT_DATA_DIR` | Store the SQLite database and logs outside the project tree. |
 | `NEWS_AGENT_DATABASE_URL` | Override `database.url`, including for Alembic. |
 | `NEWS_AGENT_MEMBERSHIP_DATABASE_URL` | Optional manai-pic membership lookup DSN. |
+| `XAI_API_KEY` | Required when `future_signals.enabled` is true. Authenticates the local `grok-4.3` financial-calendar job. |
 | `NEWS_AGENT_ADMINS` | Phone numbers or emails allowed to administer a master; comma-separated or JSON array. |
 | `RSSHUB_BASE` | Override the RSSHub base URL for RSSHub-backed sources. |
 | `BrowserWorker_PORT` / `BrowserWorker_LOCK_FILE` | Point Feed-page collection at an existing BrowserWorker daemon. |

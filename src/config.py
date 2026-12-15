@@ -11,6 +11,8 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
+from src.regions import SIGNAL_REGIONS
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RESOURCES_DIR = PROJECT_ROOT / "resources"
 load_dotenv(PROJECT_ROOT / ".env", override=False)
@@ -422,6 +424,62 @@ def get_translation_config(config: Dict) -> Dict:
         # Drained more often than the fetch cycle because the queue only grows
         # on insert or on a retry; an empty cycle is a single indexed query.
         "interval_minutes": max(1, int(translation.get("interval_minutes", 10))),
+    }
+
+
+def get_future_signals_config(config: Dict) -> Dict:
+    """Locally mined future-signal settings.
+
+    Each configured asset carries an existing signal region and one or more
+    existing sector names. The API key name is configuration while the secret
+    itself stays in the environment.
+    """
+    from src.llm import normalize_assets
+
+    future = dict(config.get("future_signals") or {})
+    assets = []
+    seen_assets: set[str] = set()
+    for raw in future.get("assets") or []:
+        if not isinstance(raw, dict):
+            continue
+        normalized = normalize_assets([raw.get("asset")], limit=1)
+        asset = normalized[0] if normalized else ""
+        area = str(raw.get("asset_area") or "").strip().upper()
+        raw_sectors = raw.get("sectors")
+        sectors = (
+            list(
+                dict.fromkeys(
+                    str(value).strip()
+                    for value in raw_sectors
+                    if str(value).strip()
+                )
+            )
+            if isinstance(raw_sectors, list)
+            else []
+        )
+        if area and area not in SIGNAL_REGIONS:
+            raise ValueError(
+                f"invalid future signal asset_area {area!r}; expected one of {SIGNAL_REGIONS}"
+            )
+        if not asset or not area or not sectors or asset in seen_assets:
+            continue
+        item = {"asset_area": area, "asset": asset, "sectors": sectors}
+        seen_assets.add(asset)
+        assets.append(item)
+    return {
+        "enabled": bool(future.get("enabled", False)),
+        "model": str(future.get("model") or "grok-4.3").strip(),
+        "base_url": str(future.get("baseUrl") or "https://api.x.ai/v1").strip(),
+        "api_key_name": str(future.get("apiKeyName") or "XAI_API_KEY").strip(),
+        "prompt": str(future.get("prompt") or "prompts/future_signals.md").strip(),
+        "cron": str(future.get("cron") or "0 6 * * *").strip(),
+        "timezone": str(future.get("timezone") or DEFAULT_DELIVERY_TIMEZONE).strip(),
+        "lookahead_days": max(1, int(future.get("lookahead_days", 14))),
+        "max_events_per_asset": max(1, int(future.get("max_events_per_asset", 5))),
+        "max_concurrent_requests": max(1, int(future.get("max_concurrent_requests", 1))),
+        "request_timeout": max(1, int(future.get("request_timeout", 120))),
+        "max_retries": max(0, int(future.get("max_retries", 2))),
+        "assets": assets,
     }
 
 
