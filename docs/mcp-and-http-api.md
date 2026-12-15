@@ -231,7 +231,7 @@ The entire batch is validated before any write. If any item is invalid, the batc
 |---|---|---|
 | `GET` | `/api/server/signals` | Latest seven days only. No time-window parameter. Supports `group=all\|hot\|watchlist`, `sector`, `regions`, `q`, `direction`, `asset`, `min_score` (strict `final_score` comparison), `locale`, and `page`. Sort order is `batch_id DESC, final_score DESC, first_seen_at DESC, id DESC`. |
 | `GET` | `/api/server/signals/{id}` | One signal detail. |
-| `GET` | `/api/server/future-signals` | Future signals ordered by `event_at ASC`. Anonymous financial-calendar data. |
+| `GET` | `/api/server/future-signals` | Future signals ordered by `event_at ASC`. Anonymous Future Events data. |
 | `GET` | `/api/server/reporters/{user_id}` | Public reporter profile and statistics. Rate fields return `null` with fewer than ten samples; `user_id = 0` returns 404. |
 | `GET` | `/api/server/reporters/{user_id}/signals` | Complete public reporter history. Supports sector, text, direction, region, asset, optional `min_score`, locale, and pagination. No seven-day window; still requires `score >= 60`. |
 | `GET` | `/api/server/watchlist-assets` | Watched assets and seven-day hit counts under the current filters. Zero-count rows included. A signed-in caller sees their own list; otherwise the shared `public` list. |

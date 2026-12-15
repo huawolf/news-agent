@@ -8,7 +8,7 @@
 
 The anonymous read-only portal is served at `/news/`.
 
-- The top-level channels are Investment Signals, Financial Calendar, and Yield. Investment Signals is the default. Its secondary tabs are Hot, Following, and GitHub Trending. Hot uses the all-signals API; GitHub reads the master cache. Financial Calendar reads `/api/server/future-signals`, filters `signal_type = future`, and orders future events by `event_at` ascending. It uses the same card layout and daily separators as Investment Signals, while the displayed time is the event trigger time rather than the ingestion time.
+- The top-level channels are Investment Signals, Future Events, and Yield. Investment Signals is the default. Its secondary tabs are Hot, Following, and GitHub Trending. Hot uses the all-signals API; GitHub reads the master cache. Future Events reads `/api/server/future-signals`, filters `signal_type = future`, and orders events by `event_at` ascending. It uses the same card layout and daily separators as Investment Signals, while the displayed time is the event trigger time rather than the ingestion time.
 - Yield hides signal search, secondary tabs, and the signal list, and shows the snapshot table instead. Returning restores the previous secondary tab. The channel is read-only and omits uploader and timestamp columns.
 - The signal list initially shows `final_score > 80` with bullish or bearish direction. The display-settings dialog can change direction, region, and minimum score. Region defaults to all. Display settings are stored in `localStorage`; signed-in users also sync to `user_preference`.
 - Only a region subset sends the `regions` parameter. All selected means no region condition. Region-agnostic signals are retained in every region view.

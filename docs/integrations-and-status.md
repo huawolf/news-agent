@@ -33,7 +33,7 @@
 | BM25 | Application implementation shared by both modes | Avoids incompatible `ts_rank_cd` and FTS5 scores and extra database extensions. |
 | Title weighting | Separate title and content search columns | Title relevance is higher; default weight is 3.0. |
 | Fetch cadence | Existing APScheduler, default 60 minutes | No new scheduler; signal freshness is measured in hours. |
-| Future-signal mining | Local daily xAI Responses API job, default 06:00 | Uses `grok-4.3` with web search, accepts plausible evidence-based paths to roughly a 2% move, writes normal `signal` rows directly, skips translation and LLM scoring, and uses `event_at` only for the Financial Calendar view. |
+| Future-signal mining | Local daily xAI Responses API job, default 06:00 | Uses `grok-4.3` with web search, accepts plausible evidence-based paths to roughly a 2% move, writes normal `signal` rows directly, skips translation and LLM scoring, and uses `event_at` only for the Future Events view. |
 | Push cadence | One delivery queue drained by one worker | Every target is sent one after another; a slow webhook never overlaps another message. |
 | Per-user schedule | One per-minute scan instead of one cron job per user | Users sit on different timezones; a scan is simpler than a scheduler entry per person. |
 | Push history | `signal_push` and `github_push` keyed by `target_id` | Two channels must not suppress each other's signals. |
@@ -84,7 +84,7 @@ Implemented:
 - RSS, Feed-page, and built-in adapter collection through the existing fetch scheduler. Local collection pre-deduplicates before scoring and rechecks before persistence. MCP reporting translates when needed, deduplicates, scores, and rechecks.
 - RSS conditional requests, Feed-page cursors, application-level BM25, and database-specific candidate recall.
 - Bilingual display layers and a master translation worker. Assets and sectors remain language-independent.
-- Local `grok-4.3` future-signal mining with web search, prompt duplicate memory, bilingual direct writes, score 100, normal deduplication/search/display/delivery, and the Financial Calendar channel.
+- Local `grok-4.3` future-signal mining with web search, prompt duplicate memory, bilingual direct writes, score 100, normal deduplication/search/display/delivery, and the Future Events channel.
 - Reporter aliases, public profiles, overall and last-10 high-score rates, complete public history, the `score >= 60` visibility floor, hidden rows, and a per-reporter daily scoring quota.
 - Separate yield intake and a read-only portal channel. Yield rows never mix with signals.
 - Responsive portal and console layouts: single-column signal cards on phones, card-style yield rows, wrapping source links, stacked console forms, and viewport-safe reporter/settings overlays.
