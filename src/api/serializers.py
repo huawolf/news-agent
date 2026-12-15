@@ -33,12 +33,14 @@ def signal_item(
     """
     title = row.title
     summary = row.summary
+    content = row.content
     keywords = list(row.keywords or [])
     fallback = False
     if locale and locale != main_locale:
         if translation is not None:
             title = translation.title or row.title
             summary = translation.summary or row.summary
+            content = translation.content or row.content
             keywords = list(translation.keywords or []) or keywords
             fallback = not translation.title
         else:
@@ -64,6 +66,10 @@ def signal_item(
         "sectors": list(row.sectors or []),
         "assets": list(row.assets or []),
         "direction": row.direction,
+        "signal_type": row.signal_type,
+        "asset_area": row.asset_area,
+        "event_at": iso(row.event_at),
+        "event_precision": row.event_precision,
         "region": row.region,
         "origin": row.origin,
         # Public name of ``signal.reported_by``: the verified manai-pic user id
@@ -75,7 +81,7 @@ def signal_item(
         "source_urls": list(row.source_urls or []),
     }
     if detail:
-        result.update({"content": row.content})
+        result.update({"content": content})
     return result
 
 

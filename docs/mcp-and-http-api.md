@@ -231,6 +231,7 @@ The entire batch is validated before any write. If any item is invalid, the batc
 |---|---|---|
 | `GET` | `/api/server/signals` | Latest seven days only. No time-window parameter. Supports `group=all\|hot\|watchlist`, `sector`, `regions`, `q`, `direction`, `asset`, `min_score` (strict `final_score` comparison), `locale`, and `page`. Sort order is `batch_id DESC, final_score DESC, first_seen_at DESC, id DESC`. |
 | `GET` | `/api/server/signals/{id}` | One signal detail. |
+| `GET` | `/api/server/future-signals` | Future signals ordered by `event_at ASC`. Anonymous financial-calendar data. |
 | `GET` | `/api/server/reporters/{user_id}` | Public reporter profile and statistics. Rate fields return `null` with fewer than ten samples; `user_id = 0` returns 404. |
 | `GET` | `/api/server/reporters/{user_id}/signals` | Complete public reporter history. Supports sector, text, direction, region, asset, optional `min_score`, locale, and pagination. No seven-day window; still requires `score >= 60`. |
 | `GET` | `/api/server/watchlist-assets` | Watched assets and seven-day hit counts under the current filters. Zero-count rows included. A signed-in caller sees their own list; otherwise the shared `public` list. |
@@ -307,7 +308,7 @@ The slaver serves a local portal and a loopback-only console. Sync and reporting
 | Method | Path | Behavior |
 |---|---|---|
 | `GET` | `/api/status` | Health check returning `{"status": "running", "mode": "slaver"}`. Master does not expose this route. |
-| `GET` | `/api/server/signals`, `/api/server/watchlist-assets`, `/api/server/sectors`, `/api/server/github-trending`, `/api/server/yields` | Local read-only portal data with master-compatible response contracts. |
+| `GET` | `/api/server/signals`, `/api/server/future-signals`, `/api/server/watchlist-assets`, `/api/server/sectors`, `/api/server/github-trending`, `/api/server/yields` | Local read-only portal data with master-compatible response contracts. |
 | `GET` | `/api/server/reporters/{user_id}`, `/api/server/reporters/{user_id}/signals` | Shared reporter routes for locally stored shared signals. |
 | `GET` | `/api/signals` | Compatibility list of the last 24 hours with `page`, `page_size`, and `locale`. |
 | `GET` | `/api/auth/status` | Revalidate the stored JWT and return verified display information, never the token. |

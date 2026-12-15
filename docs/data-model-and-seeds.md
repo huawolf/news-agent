@@ -30,8 +30,8 @@ BM25 never uses PostgreSQL `ts_rank_cd` or SQLite FTS5 `bm25()`. Those score dif
 
 | Table | Purpose | Key fields and constraints |
 |---|---|---|
-| `signal` | Core signal record shared by both modes. | `id`; nullable unique `url`; `url_hash`; `source_urls`; main-locale `title`, `summary`, `keywords`; source-language `content`; search columns; `source_name`; `published_at`; `first_seen_at`; `batch_id`; `score`; `final_score`; `sectors`; `assets`; `direction`; `region`; `origin`; `reported_by`; `is_github`. |
-| `signal_translation` | Localized display layer for one signal. | `id`; `signal_id` with cascade delete; `locale`; localized title, summary, keywords, and search columns; `status`; `retry_count`; `last_error`; timestamps; unique `(signal_id, locale)`. |
+| `signal` | Core signal record shared by news and locally mined future signals. | `id`; nullable unique `url`; `url_hash`; `source_urls`; main-locale `title`, `summary`, `keywords`; source-language or generated `content`; search columns; `source_name`; `published_at`; `first_seen_at`; `batch_id`; `score`; `final_score`; `sectors`; `assets`; `direction`; `region`; `signal_type` (`news` or `future`); `asset_area`; `event_at`; `event_precision` (`date` or `second`); `origin`; `reported_by`; `is_github`. |
+| `signal_translation` | Localized display layer for one signal. | `id`; `signal_id` with cascade delete; `locale`; localized title, summary, content, keywords, and search columns; `status`; `retry_count`; `last_error`; timestamps; unique `(signal_id, locale)`. |
 | `github_translation` | Localized display layer for a cached GitHub repository. | Composite key `(url, locale)`; `full_name`; localized `name` and `description`; `status`; `retry_count`; `last_error`; timestamps. No foreign key to `signal`. |
 | `sync_state` | Slaver pull cursors. | Singleton row; `scope = pull`; `last_pulled_at`; `last_translation_pulled_at`; `last_success_at`; `last_failure_at`. |
 | `watchlist` | Followed assets. | `id`; `owner`; `asset`; `asset_class`; `aliases`; `created_at`; unique `(owner, asset)`. Master uses `public` for the shared list and `user:<id>` for a user's own list; slaver uses `user:0`. |
@@ -54,7 +54,9 @@ BM25 never uses PostgreSQL `ts_rank_cd` or SQLite FTS5 `bm25()`. Those score dif
 
 ### 5.2 Signal indexes and visibility
 
-`signal` has a unique nullable URL, indexes on `url_hash`, `published_at`, `score`, `final_score`, `batch_id`, `first_seen_at`, `(origin, first_seen_at)`, `(region, first_seen_at)`, and `(reported_by, first_seen_at)`, plus the portal order index `(batch_id, final_score, first_seen_at, id)` and PostgreSQL GIN indexes on `assets` and `sectors`.
+`signal` has a unique nullable URL, indexes on `url_hash`, `published_at`, `score`, `final_score`, `batch_id`, `first_seen_at`, `(origin, first_seen_at)`, `(region, first_seen_at)`, `(reported_by, first_seen_at)`, and `(signal_type, event_at)`, plus the portal order index `(batch_id, final_score, first_seen_at, id)` and PostgreSQL GIN indexes on `assets` and `sectors`.
+
+Future signals use the same table and `signal_type = future`. They carry `event_at` plus `event_precision`, allowing either a date-only event or a second-level timestamp, the configured `asset_area`, and configured sector names intersected with the enabled `sector` table. `asset_area` uses the existing `GLOBAL`, `CN`, `JP`, or `EU` values. `signal_translation` supplies the complementary language directly, including content, and is marked completed so the translation worker skips it.
 
 The feed-order, `first_seen_at`, and `(region, first_seen_at)` indexes are partial on `score >= 60` for both PostgreSQL and SQLite. The reporter index is full because hidden rows still count toward the high-score-rate denominator. Candidate-recall indexes cover visible rows only: trigram GIN on `title_search` and `content_search` in PostgreSQL, and an FTS5 virtual table in SQLite. The unique URL index remains full-table so a hidden row still blocks the same URL from being scored again.
 

@@ -130,6 +130,7 @@ def store_reported_translation(
         locale,
         title=prepared.get("title") or "",
         summary=prepared.get("summary") or "",
+        content=prepared.get("content") or "",
         keywords=list(prepared.get("keywords") or []),
         status=TRANSLATION_COMPLETED,
     )

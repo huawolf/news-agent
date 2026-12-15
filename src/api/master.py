@@ -41,6 +41,7 @@ from src.db.repositories import (
     record_peer_sync,
     rename_user_api_key,
     recent_signals,
+    future_signals,
     replace_watchlist,
     set_user_regions,
     set_user_language,
@@ -242,6 +243,45 @@ async def public_signals(
                 "items": signal_items(
                     session,
                     rows[:page_size],
+                    locale=content_locale,
+                    main_locale=main_locale,
+                ),
+                "page": page,
+                "page_size": page_size,
+                "has_more": len(rows) > page_size,
+                "locale": content_locale,
+                "available_locales": get_content_languages(config),
+            }
+
+    return await asyncio.to_thread(load_page)
+
+
+@router.get("/api/server/future-signals")
+async def public_future_signals(
+    request: Request,
+    locale: str | None = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> dict:
+    """Anonymous financial calendar ordered by event time."""
+    config = request.app.state.config
+    content_locale = resolve_locale(locale, config)
+    main_locale = get_output_language(config)
+
+    def load_page() -> dict:
+        with session_scope() as session:
+            now = datetime.now(timezone.utc)
+            rows = future_signals(
+                session,
+                now=now,
+                limit=page_size + 1,
+                offset=(page - 1) * page_size,
+            )
+            return {
+                "items": signal_items(
+                    session,
+                    rows[:page_size],
+                    detail=True,
                     locale=content_locale,
                     main_locale=main_locale,
                 ),

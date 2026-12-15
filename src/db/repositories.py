@@ -304,6 +304,28 @@ def recent_signals(
     return list(session.scalars(stmt))
 
 
+def future_signals(
+    session: Session,
+    *,
+    now: datetime,
+    limit: int = 50,
+    offset: int = 0,
+) -> List[Signal]:
+    """Calendar rows ordered by the scheduled event time."""
+    return list(
+        session.scalars(
+            select(Signal)
+            .where(
+                Signal.signal_type == "future",
+                Signal.event_at > now,
+            )
+            .order_by(Signal.event_at.asc(), Signal.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+    )
+
+
 def watchlist_asset_counts(
     session: Session,
     owner: str,
@@ -434,6 +456,7 @@ def _display_text_match(query: str, locale: Optional[str], main_locale: str):
                     SignalTranslation.title_search.ilike(pattern),
                     SignalTranslation.summary_search.ilike(pattern),
                     SignalTranslation.keywords_search.ilike(pattern),
+                    SignalTranslation.content_search.ilike(pattern),
                 ),
             )
             .exists()
@@ -707,12 +730,59 @@ def translations_for(
     return {row.signal_id: row for row in rows}
 
 
+def future_signals_for_asset(
+    session: Session,
+    asset: str,
+    now: datetime,
+    *,
+    main_locale: str = "en",
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    """Future signals for the prompt's duplicate-exclusion memory."""
+    rows = list(
+        session.scalars(
+            select(Signal)
+            .where(
+                Signal.signal_type == "future",
+                Signal.event_at > now,
+                _json_list_contains(Signal.assets, asset),
+            )
+            .order_by(Signal.event_at.asc())
+            .limit(limit)
+        )
+    )
+    other_locale = "zh" if main_locale == "en" else "en"
+    translations = translations_for(session, [row.id for row in rows], other_locale)
+    values: List[Dict[str, Any]] = []
+    for row in rows:
+        translated = translations.get(row.id)
+        values.append(
+            {
+                "event_at": (
+                    row.event_at.date().isoformat()
+                    if row.event_at and row.event_precision == "date"
+                    else row.event_at.isoformat().replace("+00:00", "Z")
+                    if row.event_at
+                    else ""
+                ),
+                "event_precision": row.event_precision,
+                f"title_{main_locale}": row.title,
+                f"title_{other_locale}": (
+                    translated.title if translated is not None else row.title
+                ),
+                "direction": row.direction,
+            }
+        )
+    return values
+
+
 def queue_translation(
     session: Session,
     signal_id: str,
     locale: str,
     title: str = "",
     summary: str = "",
+    content: str = "",
     keywords: Optional[Sequence[str]] = None,
     status: str = TRANSLATION_PENDING,
 ) -> SignalTranslation:
@@ -726,9 +796,11 @@ def queue_translation(
     values = {
         "title": title,
         "summary": summary,
+        "content": content,
         "keywords": list(keywords or []),
         "title_search": build_search_text(title),
         "summary_search": build_search_text(summary),
+        "content_search": build_search_text(content),
         "keywords_search": build_search_text(" ".join(keywords or [])),
         "status": status,
         "retry_count": 0,
@@ -788,12 +860,15 @@ def mark_translation_completed(
     title: str,
     summary: str,
     keywords: Sequence[str],
+    content: str = "",
 ) -> None:
     row.title = title
     row.summary = summary
+    row.content = content
     row.keywords = list(keywords)
     row.title_search = build_search_text(title)
     row.summary_search = build_search_text(summary)
+    row.content_search = build_search_text(content)
     row.keywords_search = build_search_text(" ".join(keywords))
     row.status = TRANSLATION_COMPLETED
     row.retry_count = 0

@@ -74,6 +74,18 @@ class Signal(Base):
     assets: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
     direction: Mapped[str] = mapped_column(String(16), default="neutral", nullable=False)
     region: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    # Future signals share the regular signal storage and downstream readers.
+    # ``signal_type`` is the only discriminator the calendar view needs.
+    signal_type: Mapped[str] = mapped_column(
+        String(16), default="news", nullable=False
+    )
+    asset_area: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    event_at: Mapped[Optional[datetime]] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+    event_precision: Mapped[Optional[str]] = mapped_column(
+        String(16), nullable=True
+    )
     origin: Mapped[str] = mapped_column(String(128), default="master", nullable=False)
     reported_by: Mapped[Optional[str]] = mapped_column(
         String(128), default=SYSTEM_REPORTER, nullable=True
@@ -106,6 +118,7 @@ class Signal(Base):
             postgresql_where=text("score >= 60"),
         ),
         Index("ix_signal_reporter_first_seen", "reported_by", "first_seen_at"),
+        Index("ix_signal_type_event_at", "signal_type", "event_at"),
         Index(
             "ix_signal_feed_order",
             "batch_id",
@@ -138,10 +151,12 @@ class SignalTranslation(Base):
     locale: Mapped[str] = mapped_column(String(8), nullable=False)
     title: Mapped[str] = mapped_column(Text, default="", nullable=False)
     summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
     keywords: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
     title_search: Mapped[str] = mapped_column(Text, default="", nullable=False)
     summary_search: Mapped[str] = mapped_column(Text, default="", nullable=False)
     keywords_search: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    content_search: Mapped[str] = mapped_column(Text, default="", nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error: Mapped[str] = mapped_column(Text, default="", nullable=False)

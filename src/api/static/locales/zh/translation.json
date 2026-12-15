@@ -1,5 +1,8 @@
 {
   "title": "投资信号",
+  "calendar": "财经日历",
+  "calendarEmpty": "暂无未来事件。",
+  "calendarFail": "财经日历加载失败，请稍后重试。",
   "hot": "热点资讯",
   "watch": "关注资讯",
   "watchAssets": "关注资产",

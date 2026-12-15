@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+from datetime import datetime, timezone
 from typing import Annotated
 from urllib.parse import urlencode
 
@@ -17,6 +18,7 @@ from src.api.serializers import sector_item, signal_items, watchlist_item, yield
 from src.db.bootstrap import PLACEHOLDER_OWNER, SLAVER_WATCHLIST_OWNER
 from src.db.models import GithubCache
 from src.db.repositories import (
+    future_signals,
     get_setting,
     get_user_preferences,
     list_sectors,
@@ -111,6 +113,39 @@ def public_signals(
         )
         return {
             "items": signal_items(session, rows[:page_size], locale=content_locale, main_locale=main_locale),
+            "page": page,
+            "page_size": page_size,
+            "has_more": len(rows) > page_size,
+            "locale": content_locale,
+            "available_locales": get_content_languages(config),
+        }
+
+
+@router.get("/api/server/future-signals")
+def public_future_signals(
+    request: Request,
+    locale: str | None = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> dict:
+    config = request.app.state.config
+    content_locale = resolve_locale(locale, config)
+    main_locale = get_output_language(config)
+    with session_scope() as session:
+        rows = future_signals(
+            session,
+            now=datetime.now(timezone.utc),
+            limit=page_size + 1,
+            offset=(page - 1) * page_size,
+        )
+        return {
+            "items": signal_items(
+                session,
+                rows[:page_size],
+                detail=True,
+                locale=content_locale,
+                main_locale=main_locale,
+            ),
             "page": page,
             "page_size": page_size,
             "has_more": len(rows) > page_size,
