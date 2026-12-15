@@ -261,7 +261,7 @@ def _source_urls(value: object) -> List[str]:
             for item in value
             if isinstance(item, str) and str(item).strip().startswith(("https://", "http://"))
         )
-    )[:5]
+    )[:1]
 
 
 def _normalized_item(
