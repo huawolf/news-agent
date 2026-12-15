@@ -27,6 +27,7 @@ runs/
 *.log
 
 # Python build artifacts
+.github/
 __pycache__/
 *.py[cod]
 *$py.class
