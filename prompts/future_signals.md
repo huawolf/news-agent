@@ -53,9 +53,9 @@ Use web search to identify the event, its time and a potential impact path. Base
 mechanism such as earnings, cash flow, regulation, supply and demand, capital flows, interest rates,
 production capacity, adoption or competitive position.
 
-Include source URLs only when they are found during research. Any publicly accessible page that
-supports the reported event or scheduled time is acceptable. Do not reject a candidate because
-no source URL is available or because the source is not first-party, official or well known.
+Include one source URL only when it is found during research. Prefer the most trustworthy original
+page supporting the reported event or scheduled time, such as the company filing, regulator,
+exchange notice or event organizer. Do not reject a candidate because no source URL is available.
 
 `event_at` may use either `YYYY-MM-DD` when only the date is known, or an ISO 8601 date-time with
 explicit seconds and timezone such as `2026-12-18T19:30:00Z` or `2026-12-19T09:00:00+08:00`.
@@ -93,7 +93,8 @@ transmission mechanisms. Omit duplicates entirely. Do not return a placeholder o
 - `content_zh` and `content_en`: One paragraph of at most 180 Chinese characters or 100 English words.
 - `direction`: `bullish` or `bearish`.
 - `keywords_zh` and `keywords_en`: Exactly 10 keywords in each language.
-- `sources`: Zero to five source URLs encountered while researching the event and time.
+- `sources`: Zero or one URL. When available, return only the single most trustworthy original page
+  supporting the event and time.
 
 Keep company names, product names, model names, protocol names, asset symbols and URLs in their
 standard original form. The Chinese and English fields must preserve the same event, time, direction and
