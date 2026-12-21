@@ -203,7 +203,10 @@ def session_scope() -> Iterator[Session]:
 
 def dispose_engine() -> None:
     global _engine, _session_factory
+    from src.watchlist_cache import clear_watchlist_cache
+
     if _engine is not None:
         _engine.dispose()
     _engine = None
     _session_factory = None
+    clear_watchlist_cache()

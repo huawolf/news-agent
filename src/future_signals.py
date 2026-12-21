@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Sequence
 
 from sqlalchemy.orm import Session
 
+from src.assets import normalize_asset
 from src.config import (
     PROJECT_ROOT,
     get_content_languages,
@@ -326,6 +327,7 @@ def _values(
     now: datetime,
     batch_id: str,
 ) -> Dict:
+    canonical_asset = normalize_asset(asset, sectors=sectors) or asset
     selected = "zh" if main_locale == "zh" else "en"
     return {
         "url": prepared["canonical_url"],
@@ -346,7 +348,7 @@ def _values(
         "score": 100.0,
         "final_score": 100.0,
         "sectors": list(sectors),
-        "assets": [asset],
+        "assets": [canonical_asset],
         "direction": item["direction"],
         "region": normalize_signal_region(asset_area, sectors),
         "signal_type": FUTURE_SIGNAL_TYPE,

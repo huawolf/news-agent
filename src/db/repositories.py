@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, defer
 
+from src.assets import normalize_asset
 from src.db.models import (
     AppState,
     DedupDuplicate,
@@ -103,6 +104,10 @@ def get_signal_by_id(session: Session, signal_id: str) -> Optional[Signal]:
 
 def insert_signal(session: Session, values: Dict) -> Signal:
     values = dict(values)
+    if "assets" in values:
+        values["assets"] = normalize_assets(
+            values.get("assets"), sectors=values.get("sectors") or ()
+        )
     row_id = values.pop("id", None) or new_id()
     row = Signal(id=row_id, **values)
     session.add(row)
@@ -1681,11 +1686,95 @@ def set_user_signal_settings(session: Session, user_id: str, signal_settings: Di
 
 
 def list_watchlist(session: Session, owner: str) -> List[Watchlist]:
-    return list(
-        session.scalars(
-            select(Watchlist).where(Watchlist.owner == owner).order_by(Watchlist.created_at.asc())
-        )
+    from src.watchlist_cache import WatchlistEntry, get_watchlist, put_watchlist
+
+    cached = get_watchlist(session, owner)
+    if cached is not None:
+        return list(cached)
+    rows = session.scalars(
+        select(Watchlist)
+        .where(Watchlist.owner == owner)
+        .order_by(Watchlist.created_at.asc(), Watchlist.id.asc())
     )
+    entries = tuple(WatchlistEntry.from_row(row) for row in rows)
+    return list(put_watchlist(session, owner, entries))
+
+
+def ensure_user_watchlist_initialized(session: Session, user_id: str) -> bool:
+    """Copy the shared watchlist to a user exactly once.
+
+    Existing personal rows are preserved.  The explicit preference flag is
+    what lets a user deliberately clear every asset later without receiving
+    the shared list again.  A row lock serialises two first requests arriving
+    at the same time; SQLite ignores ``FOR UPDATE`` and remains safe under
+    its single-writer transaction model.
+    """
+    from src.watchlist_cache import invalidate_watchlist
+
+    personal_owner = f"user:{user_id}"
+    preference = session.get(UserPreference, user_id)
+    if preference is not None and preference.watchlist_initialized:
+        return False
+
+    now = datetime.now(timezone.utc)
+    insert_factory = pg_insert if is_postgres() else sqlite_insert
+    claim = insert_factory(UserPreference).values(
+        user_id=user_id,
+        language="",
+        regions=list(DEFAULT_USER_REGIONS),
+        signal_settings=None,
+        watchlist_initialized=False,
+        updated_at=now,
+    )
+    claim = claim.on_conflict_do_nothing(index_elements=[UserPreference.user_id])
+    session.execute(claim)
+    preference = session.scalar(
+        select(UserPreference)
+        .where(UserPreference.user_id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if preference is None or preference.watchlist_initialized:
+        return False
+
+    has_personal = session.scalar(
+        select(Watchlist.id).where(Watchlist.owner == personal_owner).limit(1)
+    )
+    copied = False
+    if has_personal is None:
+        shared_rows = list(
+            session.scalars(
+                select(Watchlist)
+                .where(Watchlist.owner == "public")
+                .order_by(Watchlist.created_at.asc(), Watchlist.id.asc())
+            )
+        )
+        copied_assets = set()
+        for shared in shared_rows:
+            asset = (
+                normalize_asset(shared.asset, asset_class=shared.asset_class)
+                or shared.asset
+            )
+            if asset in copied_assets:
+                continue
+            copied_assets.add(asset)
+            session.add(
+                Watchlist(
+                    id=new_id(),
+                    owner=personal_owner,
+                    asset=asset,
+                    asset_class=shared.asset_class,
+                    aliases=list(shared.aliases or []),
+                    created_at=shared.created_at,
+                )
+            )
+        copied = bool(shared_rows)
+
+    preference.watchlist_initialized = True
+    preference.updated_at = now
+    session.flush()
+    invalidate_watchlist(session, personal_owner)
+    return copied
 
 
 def reassign_watchlist_owners(session: Session, new_owner: str) -> int:
@@ -1698,7 +1787,9 @@ def reassign_watchlist_owners(session: Session, new_owner: str) -> int:
         )
     )
     moved = 0
+    affected_owners = {new_owner}
     for row in rows:
+        affected_owners.add(row.owner)
         existing = session.scalar(
             select(Watchlist).where(
                 Watchlist.owner == new_owner,
@@ -1714,6 +1805,10 @@ def reassign_watchlist_owners(session: Session, new_owner: str) -> int:
             )
             session.delete(row)
         moved += 1
+    from src.watchlist_cache import invalidate_watchlist
+
+    for owner in affected_owners:
+        invalidate_watchlist(session, owner)
     return moved
 
 
@@ -1721,21 +1816,28 @@ def replace_watchlist(session: Session, owner: str, items: Sequence[Dict]) -> Li
     session.execute(delete(Watchlist).where(Watchlist.owner == owner))
     now = datetime.now(timezone.utc)
     rows = []
+    seen = set()
     for item in items:
-        asset = str(item.get("asset") or "").strip().upper()
-        if not asset:
+        asset_class = str(item.get("asset_class") or "stock")
+        asset = normalize_asset(item.get("asset"), asset_class=asset_class) or ""
+        if not asset or asset in seen:
             continue
+        seen.add(asset)
         rows.append(
             Watchlist(
                 id=new_id(),
                 owner=owner,
                 asset=asset,
-                asset_class=str(item.get("asset_class") or "stock"),
+                asset_class=asset_class,
                 aliases=normalize_watchlist_aliases(item.get("aliases"), asset),
                 created_at=now,
             )
         )
         session.add(rows[-1])
+    session.flush()
+    from src.watchlist_cache import invalidate_watchlist
+
+    invalidate_watchlist(session, owner)
     return rows
 
 
@@ -1751,7 +1853,10 @@ def upsert_watchlist_asset(
     Re-adding an asset already on the list updates its class and aliases instead
     of violating ``uq_watchlist_owner_asset``.
     """
-    symbol = str(asset or "").strip().upper()
+    asset_class = str(asset_class or "stock")
+    symbol = normalize_asset(asset, asset_class=asset_class) or ""
+    if not symbol:
+        raise ValueError("invalid asset")
     row = session.scalar(
         select(Watchlist).where(Watchlist.owner == owner, Watchlist.asset == symbol)
     )
@@ -1761,21 +1866,24 @@ def upsert_watchlist_asset(
             id=new_id(),
             owner=owner,
             asset=symbol,
-            asset_class=str(asset_class or "stock"),
+            asset_class=asset_class,
             aliases=cleaned,
             created_at=datetime.now(timezone.utc),
         )
         session.add(row)
     else:
-        row.asset_class = str(asset_class or row.asset_class)
+        row.asset_class = asset_class or row.asset_class
         if cleaned:
             row.aliases = cleaned
     session.flush()
+    from src.watchlist_cache import invalidate_watchlist
+
+    invalidate_watchlist(session, owner)
     return row
 
 
 def watchlist_assets(session: Session, owner: str) -> List[str]:
-    return [row.asset for row in session.scalars(select(Watchlist).where(Watchlist.owner == owner))]
+    return [row.asset for row in list_watchlist(session, owner)]
 
 
 # --------------------------------------------------------------------------- misc
@@ -2115,6 +2223,7 @@ def upsert_user_delivery(
     enabled: Optional[bool] = None,
     realtime_enabled: Optional[bool] = None,
     schedule_enabled: Optional[bool] = None,
+    watchlist_only: Optional[bool] = None,
     timezone_name: Optional[str] = None,
     schedules: Optional[Sequence[Dict]] = None,
     push_limits: Optional[Dict] = None,
@@ -2138,6 +2247,8 @@ def upsert_user_delivery(
         row.realtime_enabled = realtime_enabled
     if schedule_enabled is not None:
         row.schedule_enabled = schedule_enabled
+    if watchlist_only is not None:
+        row.watchlist_only = watchlist_only
     if timezone_name is not None:
         row.timezone = timezone_name
     if schedules is not None:

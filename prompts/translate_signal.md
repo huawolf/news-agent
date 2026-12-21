@@ -30,8 +30,8 @@ argument, or add information not present in the source.
 ## Strict prohibitions
 
 - Do not translate or modify `link`, `assets`, `sectors`, `direction`, or any score.
-  `assets` is always an uppercase English symbol such as `NVDA` or `CRUDEOIL`; copy it
-  exactly.
+  `assets` uses canonical uppercase `MARKET:SYMBOL` identifiers such as `US:NVDA`,
+  `HK:02228`, `CRYPTO:BTC`, or `COMMODITY:CRUDEOIL`; copy every identifier exactly.
 - Do not output `tags`, `categories`, `score`, or any other field.
 - Keep `title`, `summary`, and `keywords` entirely in {target_language}. Keep
   `source_title`, `source_summary`, and `source_keywords` entirely in

@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import HTTPException, Request
 
 from src.auth import AuthError, Identity, authenticate, require_admin
+from src.db.repositories import ensure_user_watchlist_initialized
 from src.db.session import session_scope
 
 
@@ -17,6 +18,7 @@ async def current_identity(request: Request) -> Identity:
                 dict(request.headers),
                 project_profile=False,
             )
+            ensure_user_watchlist_initialized(session, identity.user_id)
             return identity
     except AuthError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.message) from exc
@@ -53,11 +55,13 @@ async def optional_identity(request: Request) -> Optional[Identity]:
         return None
     try:
         with session_scope() as session:
-            return await authenticate(
+            identity = await authenticate(
                 session,
                 request.app.state.config,
                 dict(request.headers),
                 project_profile=False,
             )
+            ensure_user_watchlist_initialized(session, identity.user_id)
+            return identity
     except AuthError:
         return None

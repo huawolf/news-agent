@@ -23,6 +23,7 @@ from src.db.repositories import (
     delete_yield_pools as delete_yield_pool_rows,
     delete_source,
     energy_balance,
+    ensure_user_watchlist_initialized,
     get_user_profile,
     get_user_api_key,
     get_user_language,
@@ -51,7 +52,7 @@ from src.db.repositories import (
     translations_updated_between,
 )
 from src.db.session import session_scope
-from src.llm import normalize_assets
+from src.assets import normalize_asset, normalize_assets
 from src.runtime import default_config_path, write_config_value
 from src.regions import parse_region_filter
 from src.translation import resolve_locale
@@ -60,8 +61,8 @@ from src.watchlist_summary import watchlist_asset_summary
 
 router = APIRouter()
 
-#: The shared watchlist every user falls back to (§4.1). It is the portal's
-#: public list and the list the backoffice edits.
+#: The shared watchlist used by anonymous visitors and copied once to users by
+#: :func:`ensure_user_watchlist_initialized` (§4.1).
 WATCHLIST_OWNER = "public"
 WATCHLIST_ASSET_CLASS_WHITELIST = frozenset({"stock", "crypto", "commodity"})
 
@@ -94,6 +95,7 @@ def _delivery_payload(row) -> dict:
         "enabled": bool(row.enabled),
         "realtime_enabled": bool(row.realtime_enabled),
         "schedule_enabled": bool(row.schedule_enabled),
+        "watchlist_only": bool(row.watchlist_only),
         "timezone": str(row.timezone or "UTC"),
         "schedules": [dict(item) for item in (row.schedules or [])],
         "push_limits": dict(row.push_limits or {}),
@@ -153,15 +155,13 @@ def _personal_watchlist_owner(user_id: str) -> str:
 
 
 def _watchlist_owner_for(session, identity: Optional[Identity]) -> str:
-    """Which watchlist the caller sees: their own, else the shared one.
+    """Which watchlist the caller sees.
 
-    The portal's Following tab is personalized: a user with their own assets
-    sees those, everyone else sees the shared list.
+    Signed-in users always see their own copy.  Anonymous visitors see the
+    shared public list.
     """
     if identity is not None:
-        personal = _personal_watchlist_owner(identity.user_id)
-        if list_watchlist(session, personal):
-            return personal
+        return _personal_watchlist_owner(identity.user_id)
     return WATCHLIST_OWNER
 
 
@@ -716,6 +716,10 @@ async def put_my_delivery(
                 if not isinstance(payload[key], bool):
                     raise HTTPException(status_code=400, detail=f"{key} must be a boolean")
                 setattr(row, key, payload[key])
+        if "watchlist_only" in payload:
+            if not isinstance(payload["watchlist_only"], bool):
+                raise HTTPException(status_code=400, detail="watchlist_only must be a boolean")
+            row.watchlist_only = payload["watchlist_only"]
         if timezone_name is not None:
             row.timezone = timezone_name
         if schedules is not None:
@@ -787,14 +791,10 @@ async def put_my_preferences(
 @router.get("/api/me/watchlist")
 async def get_my_watchlist(identity: Identity = Depends(current_identity)) -> dict:
     with session_scope() as session:
+        ensure_user_watchlist_initialized(session, identity.user_id)
         owner = _personal_watchlist_owner(identity.user_id)
         return {
             "items": [watchlist_item(row) for row in list_watchlist(session, owner)],
-            # The shared list is what the user falls back to, so the page can
-            # say which assets apply when their own list is empty.
-            "fallback_items": [
-                watchlist_item(row) for row in list_watchlist(session, WATCHLIST_OWNER)
-            ],
         }
 
 
@@ -834,7 +834,7 @@ async def add_my_watchlist(request: Request, payload: dict = Body(...), identity
 
 @router.get("/api/backoffice/watchlist")
 def get_shared_watchlist(_: Identity = Depends(admin_identity)) -> dict:
-    """The shared watchlist every user falls back to."""
+    """The shared watchlist that initializes future user copies."""
     with session_scope() as session:
         return {"items": [watchlist_item(row) for row in list_watchlist(session, WATCHLIST_OWNER)]}
 
@@ -1080,9 +1080,9 @@ def _validate_watchlist(items: list) -> None:
     for item in items:
         if not isinstance(item, dict):
             raise HTTPException(status_code=400, detail="invalid watchlist item")
-        asset = str(item.get("asset") or "").strip().upper()
         asset_class = str(item.get("asset_class") or "stock")
-        if not asset or len(asset) > 64 or not asset.isascii() or any(char.isspace() for char in asset):
+        asset = normalize_asset(item.get("asset"), asset_class=asset_class)
+        if not asset:
             raise HTTPException(status_code=400, detail="invalid asset")
         if asset_class not in allowed_classes or asset in seen:
             raise HTTPException(status_code=400, detail="invalid watchlist item")

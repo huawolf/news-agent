@@ -36,6 +36,7 @@ from src.db.bootstrap import SLAVER_WATCHLIST_OWNER
 from src.db.models import Signal, VISIBLE_SCORE_FLOOR
 from src.db.repositories import (
     PUBLIC_TARGET,
+    ensure_user_watchlist_initialized,
     get_user_delivery,
     get_user_language,
     get_user_regions,
@@ -69,24 +70,22 @@ def user_target_id(user_id: str) -> str:
 
 
 def effective_watch_assets(session: Session, user_id: Optional[str]) -> set:
-    """The assets a user follows: their own list, else the shared list.
+    """The assets a user follows from their own watchlist.
 
-    The personal list wins whenever it holds anything, so a user who curates
-    their own assets is never mixed with the shared defaults. An empty or
-    missing personal list falls back to the shared ``public`` list.
+    Personal lists are initialized as a one-time copy of the public list.
+    After that, an intentionally empty list stays empty.  Anonymous/shared
+    delivery callers use the public list when ``user_id`` is omitted.
     """
     if user_id:
-        own = {row.asset for row in list_watchlist(session, f"user:{user_id}")}
-        if own:
-            return own
+        return {row.asset for row in list_watchlist(session, f"user:{user_id}")}
     return {row.asset for row in list_watchlist(session, "public")}
 
 
 def shared_watch_assets(session: Session, config: dict, owner: Optional[str] = None) -> set:
     """The instance-wide watchlist: the portal's public list on master.
 
-    A user with their own assets never mixes with this list; the fallback
-    exists so a user who never curated a list still follows the shared one.
+    This is used by shared channels and anonymous delivery.  Signed-in user
+    targets receive their own copied list from :func:`user_delivery_targets`.
     """
     watch_owner = owner or (
         "public" if get_mode(config) == "master" else SLAVER_WATCHLIST_OWNER
@@ -164,6 +163,7 @@ def build_delivery(
     regions: Optional[Iterable[str]] = None,
     directions: Optional[Iterable[str]] = None,
     include_github: bool = True,
+    watchlist_only: bool = False,
     owner: Optional[str] = None,
 ) -> dict:
     """Build the message body for one delivery target.
@@ -171,7 +171,8 @@ def build_delivery(
     The selection rules are the digest rules: one signal per asset across the
     whole message, the hot section first, the watchlist section on what the hot
     section left free, and a topic quota. The already-pushed memory is scoped
-    to ``target_id``.
+    to ``target_id``. ``watchlist_only`` skips Hot and GitHub while retaining
+    the Watchlist caps, filters and push history.
     """
     main_locale = get_output_language(config)
     content_locale = resolve_locale(locale, config)
@@ -189,14 +190,16 @@ def build_delivery(
 
     ledger = AssetLedger()
     topic_ledger = TopicLedger(limits["max_per_topic"])
-    hot = _hot_section(
-        config,
-        candidates,
-        limits=limits,
-        ledger=ledger,
-        topic_ledger=topic_ledger,
-        exclude_ids=already_pushed,
-    )
+    hot = []
+    if not watchlist_only:
+        hot = _hot_section(
+            config,
+            candidates,
+            limits=limits,
+            ledger=ledger,
+            topic_ledger=topic_ledger,
+            exclude_ids=already_pushed,
+        )
     selected = {row.id for row in hot}
 
     watch = _watchlist_section(
@@ -211,7 +214,7 @@ def build_delivery(
     selected.update(row.id for row in watch)
 
     github: list = []
-    if include_github:
+    if include_github and not watchlist_only:
         github = _github_section(
             session,
             config,
@@ -223,6 +226,7 @@ def build_delivery(
     return {
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "locale": content_locale,
+        "watchlist_only": bool(watchlist_only),
         "hot": signal_items(session, hot, locale=content_locale, main_locale=main_locale),
         "watchlist": signal_items(session, watch, locale=content_locale, main_locale=main_locale),
         "github": github,
@@ -326,6 +330,7 @@ def ensure_user_delivery(session: Session, config: dict, user_id: str):
         enabled=True,
         realtime_enabled=False,
         schedule_enabled=bool(schedules),
+        watchlist_only=False,
         timezone_name=str(delivery.get("timezone") or DEFAULT_DELIVERY_TIMEZONE),
         schedules=schedules,
         push_limits={
@@ -348,6 +353,7 @@ def user_delivery_targets(session: Session, config: dict) -> List[Dict]:
     for row in list_user_deliveries(session):
         if not row.enabled or not str(row.webhook_url or "").strip():
             continue
+        ensure_user_watchlist_initialized(session, row.user_id)
         limits = limits_for(row, config)
         settings = get_user_signal_settings(session, row.user_id)
         limits["min_score"] = float(settings["min_score"])
@@ -364,6 +370,7 @@ def user_delivery_targets(session: Session, config: dict) -> List[Dict]:
                 "watch_assets": effective_watch_assets(session, row.user_id),
                 "realtime_enabled": bool(row.realtime_enabled),
                 "schedule_enabled": bool(row.schedule_enabled),
+                "watchlist_only": bool(row.watchlist_only),
                 "schedules": list(row.schedules or []),
                 "timezone": str(row.timezone or "UTC"),
                 "last_scheduled_at": row.last_scheduled_at,

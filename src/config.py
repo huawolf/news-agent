@@ -434,7 +434,7 @@ def get_future_signals_config(config: Dict) -> Dict:
     existing sector names. The API key name is configuration while the secret
     itself stays in the environment.
     """
-    from src.llm import normalize_assets
+    from src.assets import normalize_assets
 
     future = dict(config.get("future_signals") or {})
     assets = []
@@ -442,8 +442,6 @@ def get_future_signals_config(config: Dict) -> Dict:
     for raw in future.get("assets") or []:
         if not isinstance(raw, dict):
             continue
-        normalized = normalize_assets([raw.get("asset")], limit=1)
-        asset = normalized[0] if normalized else ""
         area = str(raw.get("asset_area") or "").strip().upper()
         raw_sectors = raw.get("sectors")
         sectors = (
@@ -457,6 +455,10 @@ def get_future_signals_config(config: Dict) -> Dict:
             if isinstance(raw_sectors, list)
             else []
         )
+        normalized = normalize_assets(
+            [raw.get("asset")], limit=1, sectors=sectors
+        )
+        asset = normalized[0] if normalized else ""
         if area and area not in SIGNAL_REGIONS:
             raise ValueError(
                 f"invalid future signal asset_area {area!r}; expected one of {SIGNAL_REGIONS}"
@@ -480,6 +482,40 @@ def get_future_signals_config(config: Dict) -> Dict:
         "request_timeout": max(1, int(future.get("request_timeout", 120))),
         "max_retries": max(0, int(future.get("max_retries", 2))),
         "assets": assets,
+    }
+
+
+def get_futu_watchlist_news_config(config: Dict) -> Dict:
+    """Settings for the anonymous Futu watchlist-news batch pipeline."""
+    from src.assets import normalize_asset
+
+    settings = dict(config.get("futu_watchlist_news") or {})
+    raw_map = settings.get("symbol_map") or {}
+    symbol_map = {}
+    if isinstance(raw_map, dict):
+        for key, value in raw_map.items():
+            clean_value = str(value or "").strip().upper()
+            if not clean_value:
+                continue
+            raw_key = str(key or "").strip().upper()
+            canonical_key = normalize_asset(raw_key) or raw_key
+            if canonical_key:
+                symbol_map[canonical_key] = clean_value
+    return {
+        "enabled": bool(settings.get("enabled", False)),
+        "prompt": str(
+            settings.get("prompt") or "prompts/futu_news_batch.md"
+        ).strip(),
+        "minimum_cycle_minutes": max(
+            60, int(settings.get("minimum_cycle_minutes", 60))
+        ),
+        "max_items_per_asset": min(
+            20, max(1, int(settings.get("max_items_per_asset", 20)))
+        ),
+        "request_timeout": max(1, int(settings.get("request_timeout", 10))),
+        "node_binary": str(settings.get("node_binary") or "").strip(),
+        "minimum_score": min(100, max(81, int(settings.get("minimum_score", 81)))),
+        "symbol_map": symbol_map,
     }
 
 

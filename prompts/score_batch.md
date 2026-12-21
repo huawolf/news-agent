@@ -9,9 +9,9 @@ likely to rise or fall. Do not produce news summaries.
 `title`, `summary`, and `keywords` must use the same language with no mixing. Keep product
 names, company names, model names, repository names, and URLs unchanged.
 
-`assets` is always English in both Chinese and English output. `sectors` must copy the
-configured sector names verbatim. `region` may use only the fixed region codes. These
-three fields do not change with the output language.
+`assets` always uses canonical uppercase `MARKET:SYMBOL` identifiers in Chinese and English
+output. `sectors` must copy the configured sector names verbatim. `region` may use only the
+fixed region codes. These three fields do not change with the output language.
 
 ## Headlines and summaries
 
@@ -70,12 +70,17 @@ Set at most one flag to `true`. A normal signal has all three flags set to `fals
 |---|---|---|
 | `is_aggregate` | Covers multiple unrelated events at once | Daily or weekly roundups, market recaps, rankings, multiple subheads or briefs |
 | `is_low_content` | No analyzable content | Headline only, table of contents, navigation, preview, or subscription prompt |
-| `is_low_value` | Has content but no actionable increment | Pure price recap, event preview, recycled old news, routine version update, one-sided opinion or rumor, industry primer, entertainment gossip, career reflections |
+| `is_low_value` | Has content but no actionable increment | Pure price recap, event preview, recycled old news, routine version update, unsupported opinion or unverified rumor, industry primer, entertainment gossip, career reflections |
 
 The test is not a low score. Ask whether the item can change a reader's judgment or
 action about an industry, company, or asset. Keep a low-scoring item that discloses a
 full-year guidance increase. Drop a high-scoring item that only reports that a conference
 took place.
+
+Concrete material catalysts proposed or announced by activists, regulators, courts,
+clinical programs, customers, suppliers, or issuers remain actionable even when board
+approval, financing, clinical efficacy, or commercial execution is not final. Uncertainty
+about the outcome is not by itself a reason to mark the item low-value or neutral.
 
 ## Personal interest preferences
 
@@ -129,6 +134,18 @@ no specific ticker or the direction must be `neutral`.
 Assign a final score based on both quality and signal value. Do not simply average the
 two. Lower the total when quality is poor or relevance is weak.
 
+When `direction` is `bullish` or `bearish` because the concrete event and transmission path
+meet the roughly 2% threshold, assign `score` of at least 81. This is a directional signal
+floor. A secondary or influencer source may keep `quality_score` below 70, but source
+quality alone must not pull a clear directional catalyst below 81. Use `quality_score` and
+execution certainty to distinguish values within the 81-100 range.
+
+Do not apply this floor to unsupported rumors, generic announcements, routine updates,
+or items whose direction remains `neutral`. A concrete large buyback proposal and an FDA
+clearance or trial start that materially advances a valuable pipeline qualify when the
+direction threshold is met, even while approval, efficacy, or commercial execution remains
+uncertain.
+
 ## GitHub Trending exception
 
 When `source` points to GitHub Trending, score the repository by open-source value, with
@@ -144,10 +161,20 @@ tools, templates, and awesome-lists score below 60.
 
 `assets` is the key used for search, watchlists, and deduplication. Output rules:
 
-- Uppercase English, with no spaces, hyphens, `$` prefix, or exchange suffix, such as
-  `NVDA` or `BTC`.
-- Non-security, index, and thematic assets use the same uppercase English form, such as
-  `CRUDEOIL`, `GOLD`, `DXY`, `US10Y`, `NASDAQ100`, or `AICHAIP`.
+- Use canonical uppercase ASCII `MARKET:SYMBOL` identifiers with no spaces or `$` prefix.
+  Stock markets use country/region codes: `US:NVDA`, `US:AAPL`, `HK:02228`,
+  `HK:00700`, `CN:600519`, `CN:000001`, `JP:6806`, `KR:005930`, `TW:2330`,
+  `GB:SHEL`, `DE:SAP`, `FR:MC`, `NL:ASML`, `CH:NESN`, or `CA:RY`.
+- Hong Kong stock codes are numeric and always padded to five digits. China A-share codes
+  are six digits. Preserve leading zeros. The market is the security's listing market,
+  even when the company operates elsewhere.
+- Non-equity assets use an asset-type namespace: `CRYPTO:BTC`, `CRYPTO:ETH`,
+  `COMMODITY:CRUDEOIL`, `COMMODITY:GOLD`, `COMMODITY:BRENT`, `INDEX:SP500`,
+  `INDEX:NASDAQ100`, `INDEX:DJI`, `INDEX:PHLXSEMI`, `INDEX:AICHAIP`, `MACRO:DXY`, and
+  `MACRO:US10Y`.
+- Never use broker suffixes such as `NVDA-US` or `02228-HK` in `assets`. Put the bare
+  symbol after the canonical colon and preserve any `reported_assets` identifier exactly
+  when the facts support it.
 - Do not invent instruments. Broad labels such as "tech stocks" or "crypto" are not
   specific assets. When the standard form is uncertain, omit the asset instead of emitting
   a localized name or placeholder.
@@ -162,16 +189,29 @@ and evaluate the direction threshold against that asset. Do not treat the presen
 
 `direction` is a single signal-level value based on the most affected related asset:
 
-- `bullish`: A reasonable expectation that the asset rises by 2% or more.
-- `bearish`: A reasonable expectation that the asset falls by 2% or more.
-- `neutral`: Less than 2% expected move, conflicting direction, or insufficient evidence.
+- `bullish`: A credible, concrete path makes a rise of about 2% or more the reasonable
+  near-term expectation.
+- `bearish`: A credible, concrete path makes a fall of about 2% or more the reasonable
+  near-term expectation.
+- `neutral`: No credible path to about a 2% move, materially opposing effects cancel out,
+  or the reported change is routine and non-material.
 
-Base the threshold on explicit fundamentals, flows, supply-demand, or policy impact. Do not
-assign a direction automatically because of a company name or product launch. Company news
-may map to its ticker (for example, Cloudflare maps to `NET`), but a beta, partnership, or
-roadmap with no verifiable effect on adoption, revenue, orders, or profit must not be
-`bullish`; use `neutral`. Also use `neutral` when there is no related asset or the expected
-impact is below 2%.
+Classify the expected near-term market impact, not certainty that the underlying outcome
+will occur. A concrete event can be bullish or bearish when its scope, transmission path,
+and potential valuation, cash-flow, risk, or expectation effect are material, even if board
+or shareholder approval, financing, final clinical data, regulatory review, or commercial
+execution remains pending. State that uncertainty in the summary instead of forcing
+`neutral` merely because the outcome is not confirmed.
+
+Examples that can meet the threshold when tied directly to the affected asset include a
+specific large buyback or activist campaign with quantified terms; FDA IND clearance or a
+trial start that materially advances a valuable pipeline and changes its risk or valuation;
+and a large definitive order, contract, price change, capacity decision, or regulatory
+action. These examples are not automatic. A generic product announcement, early discovery,
+MOU, beta, partnership, or roadmap without a credible path to material adoption, economics,
+cash flow, risk, or valuation remains `neutral`. Price movement alone does not establish
+direction. Also use `neutral` when there is no related asset or the expected net impact is
+below 2%.
 
 ## Sector classification
 
@@ -249,7 +289,7 @@ exact configured names instead):
       "score": 95,
       "quality_score": 90,
       "interest_score": 98,
-      "assets": ["NVDA"],
+      "assets": ["US:NVDA"],
       "direction": "bullish",
       "sectors": ["<configured sector name>"],
       "region": "GLOBAL",
@@ -269,7 +309,8 @@ exact configured names instead):
 2. Output JSON only, with no Markdown or explanation. Escape double quotes inside strings.
 3. A normal signal must include `title` and `summary`. Emit only the listed fields.
 4. Do not mix `assets` and `keywords`. `sectors` contains sector names only.
-5. `assets` is always English. `title`, `summary`, and `keywords` use the output language.
+5. `assets` is always canonical uppercase `MARKET:SYMBOL`. `title`, `summary`, and
+   `keywords` use the output language.
 6. When an input item is a duplicate, omit it entirely. Do not return `is_duplicate`,
    `duplicate_of`, or another placeholder marker.
 7. A normal signal has at most 5 assets, all belonging to the same event. An item covering

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import secrets
 from datetime import datetime, timezone
 from typing import Annotated
@@ -33,7 +32,7 @@ from src.db.repositories import (
     set_setting,
     upsert_watchlist_asset,
 )
-from src.llm import normalize_assets
+from src.assets import normalize_asset, normalize_assets
 from src.membership import enrich_membership
 from src.regions import parse_region_filter
 from src.db.session import session_scope
@@ -310,9 +309,9 @@ def put_watchlist(request: Request, payload: dict = Body(...)) -> dict:
     for item in items:
         if not isinstance(item, dict):
             raise HTTPException(status_code=400, detail="invalid item")
-        asset = str(item.get("asset") or "").strip().upper()
         asset_class = str(item.get("asset_class") or "stock")
-        if not re.fullmatch(r"[A-Z0-9.]{1,32}", asset) or asset in seen:
+        asset = normalize_asset(item.get("asset"), asset_class=asset_class)
+        if not asset or asset in seen:
             raise HTTPException(status_code=400, detail="invalid or duplicate asset")
         if asset_class not in {"stock", "crypto", "commodity"}:
             raise HTTPException(status_code=400, detail="invalid asset class")

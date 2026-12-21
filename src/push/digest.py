@@ -286,7 +286,16 @@ def digest_markdown(digest: dict) -> str:
         str(digest.get("locale") or "en"), DIGEST_SECTIONS["en"]
     )
     lines = [title, ""]
-    for heading, key in ((hot_label, "hot"), (watch_label, "watchlist"), (github_label, "github")):
+    sections = (
+        ((watch_label, "watchlist"),)
+        if digest.get("watchlist_only")
+        else (
+            (hot_label, "hot"),
+            (watch_label, "watchlist"),
+            (github_label, "github"),
+        )
+    )
+    for heading, key in sections:
         lines.extend([f"## {heading}", ""])
         for item in digest.get(key) or []:
             lines.append(f"- [{item.get('title', '')}]({item.get('url', '')}) — {item.get('summary', '')}")

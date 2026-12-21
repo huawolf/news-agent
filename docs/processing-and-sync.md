@@ -40,20 +40,20 @@ Scoring output includes `assets`, `direction`, and `sectors` in addition to scor
 
 Asset rules:
 
-- `assets` is always English, uppercase, with no spaces, hyphens, `$` prefix, or exchange suffix. This does not change with output language.
-- Stocks, ETFs, and crypto tokens use common tickers such as `NVDA`, `AAPL`, or `BTC`.
-- Non-security assets use one standard English form such as `CRUDEOIL`, `GOLD`, `DXY`, `US10Y`, or `BRENT`.
-- Indexes and themes use forms such as `NASDAQ100`, `SP500`, `PHLXSEMI`, or `AICHAIP`.
+- `assets` is always an uppercase ASCII `MARKET:SYMBOL` identifier with no spaces or `$` prefix. This does not change with output language.
+- Stocks and ETFs use their listing market, such as `US:NVDA`, `US:AAPL`, `HK:02228`, `HK:00700`, `CN:600519`, `CN:000001`, `JP:6806`, or `KR:005930`. Hong Kong numeric codes are padded to five digits and China A-share codes are six digits. Provider symbols such as `02228-HK` belong to adapters.
+- Crypto uses `CRYPTO:BTC` or `CRYPTO:ETH`; commodities use `COMMODITY:CRUDEOIL`, `COMMODITY:GOLD`, `COMMODITY:SILVER`, or `COMMODITY:BRENT`; indexes use `INDEX:NASDAQ100`, `INDEX:SP500`, `INDEX:PHLXSEMI`, or `INDEX:AICHAIP`; macro series use `MACRO:DXY` or `MACRO:US10Y`.
 - At most five assets are allowed per signal. If no standard form is known, omit the asset rather than emitting a placeholder or a Chinese name.
-- The application removes surrounding whitespace and `$`, removes internal whitespace, uppercases, deduplicates, and discards non-ASCII and overlong values. Discarding Chinese is intentional: accepting it would reintroduce a second spelling of the same entity.
+- The application normalizes market and symbol casing, pads Hong Kong codes, deduplicates, and discards non-ASCII and overlong values. It accepts legacy bare or suffix forms such as `NVDA`, `2228.HK`, and `6806.T` while converting them to `US:NVDA`, `HK:02228`, and `JP:6806`. Migration `0029_market_qualified_assets` converts existing `signal.assets`, pending `report_queue.payload.assets`, and `watchlist.asset` rows, and merges watchlist aliases when two spellings map to one canonical ID.
 - There is no ticker-existence validation because there is no asset master table. The hard spelling rule plus deterministic normalization is the current contract.
 - When master re-scores a reported signal, the reporter's normalized assets are included in the scoring input as `reported_assets`. They are candidate identifiers rather than a trusted direction. The model verifies them against the title and content, then evaluates the direction threshold against the most directly affected reported asset.
 
 Direction:
 
 - `direction` is one of `bullish`, `bearish`, or `neutral`; invalid values become `neutral`.
-- The judgment is based on the most affected asset. Bullish means a reasonable expectation of a 2% or greater rise; bearish means a 2% or greater fall. Insufficient magnitude, conflicting evidence, or no asset means neutral.
-- Company product, beta, or partnership news may link a ticker, but a link is not automatically bullish. Without verifiable adoption, revenue, order, or profit impact, use `neutral`.
+- The judgment is based on the most affected asset and reflects expected near-term market impact. Bullish means a credible, concrete path to a roughly 2% or greater rise; bearish means the equivalent downside path. The event does not need final approval, completed financing, clinical success, or realized revenue to qualify when its materiality and transmission path are concrete and the remaining uncertainty is disclosed.
+- Company product, beta, partnership, MOU, early discovery, or roadmap news may link a ticker without creating a credible path to material adoption, economics, cash flow, risk, or valuation. Those items remain `neutral`; price movement alone does not decide direction.
+- A clear directional signal with a concrete material transmission path has a scoring floor of 81. Source quality is recorded separately: a secondary source can have a lower `quality_score` without reducing a qualifying bullish or bearish catalyst below 81. Unsupported rumors, generic announcements, and neutral items receive no floor.
 
 Sector and event rules:
 
@@ -106,7 +106,7 @@ Tokenization happens before storage. `title_search`, `summary_search`, `keywords
 
 Additional rules:
 
-- Asset tickers are appended to `title_search` in uppercase so asset search is not lost to lowercasing.
+- Canonical asset IDs are appended to `title_search` in uppercase so asset search is not lost to lowercasing.
 - A configurable user dictionary can add asset aliases, product names, and sector terms.
 - Dedup queries strip HTML and URLs, tokenize with the same jieba path, remove stopwords, punctuation, digits, and single letters, keep English tokens of at least two letters and Chinese tokens containing CJK characters, deduplicate, and take the first 10 tokens.
 - User search uses the same tokenizer, takes the first five tokens, and applies token AND.
@@ -122,9 +122,10 @@ Defaults are `TITLE_WEIGHT = 3.0`, `k1 = 1.5`, and `b = 0.75`. PostgreSQL uses `
 
 ### 7.6 Push structure
 
-A message has three sections. Every push target builds the same message shape
-from the same selection code; only the watchlist, the limits and the
-already-pushed memory differ between targets.
+A message normally has three sections. Every push target builds its message
+from the same selection code; only the watchlist, the limits, the
+already-pushed memory, and the optional watchlist-only switch differ between
+targets.
 
 | Section | Default limit | Selection |
 |---|---|---|
@@ -137,6 +138,10 @@ The first two limits are editable from 0 to 100; 0 disables that section. `deliv
 `delivery.push_limits.min_score` defaults to 80 and is applied as `final_score > min_score`; exactly 80 does not qualify. Digest candidates are sorted by `final_score`, not arrival order. The portal's default batch-first ordering must not be reused for digests.
 
 Per-user display preferences are configured on the settings page and apply to both the portal query and that user's Feishu delivery. The default is `GLOBAL` plus `CN`, `bullish` plus `bearish`, and `final_score > 80`. A user-specific region or direction filter narrows both realtime and scheduled Feishu candidates. Region-less crypto, commodity, and frontier-technology signals remain eligible under any region selection.
+
+When a user enables `watchlist_only`, both that user's realtime and scheduled Feishu messages skip Hot and GitHub and contain only the Watchlist section. Their watchlist caps and filters still apply. Shared Telegram and public Feishu delivery do not expose this switch and keep the normal three-section behavior.
+
+On a user's first authenticated request, the master copies the current `public` watchlist into `user:<id>` one row at a time and marks `user_preference.watchlist_initialized`. An existing personal list is preserved. Later empty lists remain empty, while anonymous portal requests and shared channels continue to read `public`. Watchlist reads are held as immutable in-process snapshots for five minutes, with immediate owner-level invalidation on repository writes; a separate process observes a write no later than the next TTL expiry.
 
 Realtime delivery uses a compact message instead of the scheduled digest template. It combines the selected hot and watchlist signals under the `热点资讯（YYYY-MM-DD HH:MM UTC）` heading, numbers each item, and renders the title, summary, and finally a Markdown `原文链接` pointing to that signal's source URL on one line. Scheduled delivery keeps the full digest sections and summaries.
 
@@ -223,6 +228,16 @@ GitHub display text is localized through `github_translation`, keyed by `(url, l
 
 The model returns exact bilingual title, summary, content, keywords, `event_at`, direction and at most one preferred original source URL. `event_at` accepts either a date (`YYYY-MM-DD`) or a timezone-aware second-level timestamp. `event_precision` records which form was supplied. `asset_area` and `sectors` come from each configured asset, not from model output. `asset_area` uses the existing region enum, and configured sectors are intersected with enabled names from the `sector` table before an asset is processed. The local pipeline keeps only the first valid source URL, validates the event time and fields, runs URL then BM25 deduplication, inserts the row with `signal_type = future`, configured `asset_area` and sectors, `score = 100`, and `final_score = 100`, writes the complementary locale as a completed `signal_translation`, refreshes search indexes, and triggers normal realtime delivery. Future signals skip the ordinary translation and LLM-scoring calls but continue through persistence, search, portal display, push and calendar filtering.
 
+### 8.0.1 Futu watchlist-news batch
+
+The master-only `futu_watchlist_news` job snapshots the union of `public` and `user:*` stock watchlists when a batch starts. The snapshot is processed with one Futu asset per minute. After all assets finish, the next batch starts after `max(futu_watchlist_news.minimum_cycle_minutes, asset_count)` minutes, so each asset is queried no more than once an hour unless a batch takes longer. A lock prevents overlapping batches, and one invocation processes at most one asset.
+
+The batch cursor, current snapshot, per-asset last processed news time, same-timestamp news IDs, and session state live only in the master process memory. A restart starts a fresh batch. URL and BM25 deduplication remain the durable guard against reprocessing rows already stored in `signal`; a previously rejected item may be evaluated once again after a restart.
+
+Futu requests use a process-local anonymous CookieJar, session warm-up and the page's WAF challenge. No Futu account is required, credentials are not stored, and the production client has no dependency on BA2. Node.js is resolved from `node_binary` or `PATH`; the challenge runs in a bounded subprocess.
+
+Each asset fetch reads the current Top 20 list with no pagination. Items older than the in-memory watermark are discarded before scoring. `prompts/futu_news_batch.md` evaluates all fresh items for the asset and returns one decision per input. Neutral and non-material items remain only in the in-memory processed state. Bullish and bearish items with `score >= 81` pass URL and BM25 deduplication before entering `signal` with `source_name = Futu`, normal translation, search indexing and realtime delivery.
+
 ### 8.1 Schedules
 
 Fetch, push, and conditional translation work all run on the existing APScheduler instance.
@@ -230,6 +245,7 @@ Fetch, push, and conditional translation work all run on the existing APSchedule
 | Trigger | Default | Action |
 |---|---|---|
 | Fetch | `schedule.fetch_enabled` plus `schedule.fetch_interval_minutes`, 60 | Pull, collect, deduplicate, score, persist, report. A false fetch switch removes the scheduled job. |
+| Futu watchlist news | `futu_watchlist_news.enabled`; one scheduler trigger each minute | Master only. Processes one asset from the current watchlist batch, then waits until the batch reaches its configured minimum cycle. |
 | Push | `delivery.schedules` cron; sample at 09:00 and 17:00 daily | Read the local database and deliver to the shared channels. Never collects or reports. |
 | User push | Every minute; each user's own weekday and `HH:MM` plan | Deliver to the users whose plan is due, in their own timezone. |
 | Translation | `translation.interval_minutes`, 10 | Master only, and only when `content_languages` contains a locale other than the main locale. Retries pending and failed translations. |

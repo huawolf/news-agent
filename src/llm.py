@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from src.assets import normalize_assets
 from src.llm_protocol import (
     ANTHROPIC_MESSAGES,
     OPENAI_CHAT,
@@ -300,7 +301,9 @@ def _entry_prompt_view(entry: Dict) -> Dict:
         "source": entry.get("source", "未知来源"),
         "published": entry.get("published", ""),
         "content": entry.get("content", "")[:1000],
-        "reported_assets": entry.get("assets") or [],
+        "reported_assets": normalize_assets(
+            entry.get("assets") or [], sectors=entry.get("sectors") or ()
+        ),
     }
 
 
@@ -721,40 +724,6 @@ async def score_batch(
     return _merge_scores(entries, all_scores, sectors), alert_errors
 
 
-MAX_ASSETS = 5
-
-
-def normalize_assets(assets: object, limit: int = MAX_ASSETS) -> List[str]:
-    """Normalize asset symbols so one entity always maps to a single form.
-
-    Assets are English-only by contract: strip ``$`` and whitespace, uppercase,
-    and drop anything non-ASCII. Dropping non-ASCII is deliberate — a Chinese
-    name means the model ignored the prompt, and keeping it would reintroduce
-    the second spelling of the same entity. At most ``limit`` survive: beyond
-    that the list is noise, not signal.
-
-    Public because the master's report path must apply the same rules to values
-    a slaver passed through; a second implementation would drift.
-    """
-    if not isinstance(assets, list):
-        return []
-
-    normalized: List[str] = []
-    for raw in assets:
-        if not isinstance(raw, str):
-            continue
-        name = raw.strip().lstrip("$").strip()
-        name = "".join(name.split())
-        if not name or len(name) > 40 or not name.isascii():
-            continue
-        name = name.upper()
-        if name not in normalized:
-            normalized.append(name)
-        if len(normalized) >= limit:
-            break
-    return normalized
-
-
 WATCHLIST_ASSET_CLASSES = ("stock", "crypto", "commodity")
 
 #: The prompt asks for the English enum, but a model slip can still return the
@@ -867,7 +836,10 @@ async def recognize_watchlist_assets(text: str, config: Dict) -> List[Dict]:
     for candidate in candidates:
         if not isinstance(candidate, dict):
             continue
-        normalized = normalize_assets([candidate.get("asset")], limit=1)
+        asset_class = normalize_asset_class(candidate.get("asset_class"))
+        normalized = normalize_assets(
+            [candidate.get("asset")], limit=1, asset_class=asset_class
+        )
         if not normalized:
             continue
         asset = normalized[0]
@@ -882,7 +854,7 @@ async def recognize_watchlist_assets(text: str, config: Dict) -> List[Dict]:
         result.append(
             {
                 "asset": asset,
-                "asset_class": normalize_asset_class(candidate.get("asset_class")),
+                "asset_class": asset_class,
                 "aliases": aliases,
             }
         )
@@ -1026,9 +998,14 @@ def _merge_scores(
             if direction not in DIRECTIONS:
                 direction = "neutral"
 
-        assets = normalize_assets(score_data.get("assets")) or normalize_assets(
-            entry.get("assets")
+        inferred_sectors = (
+            score_data.get("sectors")
+            if isinstance(score_data.get("sectors"), list)
+            else entry.get("sectors")
         )
+        assets = normalize_assets(
+            score_data.get("assets"), sectors=inferred_sectors or ()
+        ) or normalize_assets(entry.get("assets"), sectors=inferred_sectors or ())
 
         # `keywords` drives signal-to-signal dedup, so an entry the model left
         # without a usable list still needs the fixed 10 keywords built locally
@@ -1047,6 +1024,9 @@ def _merge_scores(
         title = _clean_text(score_data.get("title")) or _clean_text(entry.get("title"))
         summary = _clean_text(score_data.get("summary")) or _clean_text(
             entry.get("summary")
+        )
+        content = _clean_text(score_data.get("content")) or _clean_text(
+            entry.get("content")
         )
 
         # A model that ignored the "drop empty input" instruction writes a
@@ -1070,6 +1050,7 @@ def _merge_scores(
                 "title": title,
                 "score": score_value,
                 "summary": summary,
+                "content": content,
                 "quality_score": score_data.get("quality_score", 0),
                 "interest_score": score_data.get("interest_score", 0),
                 # Compatibility with older models: accept the legacy marker,

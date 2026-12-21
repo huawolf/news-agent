@@ -22,6 +22,7 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from src.assets import normalize_assets
 from src.config import get_report_config, get_server_url
 
 logger = logging.getLogger(__name__)
@@ -145,12 +146,7 @@ def to_report_item(
 
     assets = get("assets")
     if isinstance(assets, (list, tuple)):
-        normalized = [
-            str(a).strip().upper().replace("$", "").replace(" ", "")
-            for a in assets
-            if str(a).strip()
-        ]
-        item["assets"] = normalized[:MAX_ASSETS]
+        item["assets"] = normalize_assets(list(assets), limit=MAX_ASSETS)
 
     direction = get("direction")
     if direction in DIRECTIONS:

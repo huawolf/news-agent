@@ -25,10 +25,12 @@ standard identifier during web search. Return candidates only when they affect t
 Return complete Chinese and English title, summary and content fields in the same response.
 Do not translate a submitted future signal later.
 
-The configured sectors are research context. Do not output `sectors`, because the application
-stores them from configuration. `assets` must remain uppercase English with no spaces, hyphens,
-`$` prefix or exchange suffix. `event_at`, `direction` and `sources` do not change with output
-language.
+The configured sectors are research context. Do not output `sectors` or `assets`, because the
+application stores them from configuration. The configured asset is a canonical uppercase
+`MARKET:SYMBOL` identifier such as `US:NVDA`, `HK:02228`, `CN:600519`, `JP:6806`,
+`CRYPTO:ANT`, or `COMMODITY:GOLD`. Use its readable symbol or company name during web search,
+while the stored asset identifier stays unchanged. `event_at`, `direction` and `sources` do not
+change with output language.
 
 ## Future event definition
 

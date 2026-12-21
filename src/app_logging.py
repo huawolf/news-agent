@@ -61,12 +61,17 @@ class _RouteFilter(logging.Filter):
 def configure_logging(log_dir: Path, retention_days: int = 30) -> logging.Logger:
     """Attach subsystem file handlers and a console stream exactly once."""
     root = logging.getLogger()
-    if any(
+    configured = any(
         isinstance(filter_, _RouteFilter)
         for handler in root.handlers
         for filter_ in handler.filters
-    ):
-        root.setLevel(logging.INFO)
+    )
+    root.setLevel(logging.INFO)
+    # APScheduler emits two INFO records for every trigger, including minute
+    # scans that intentionally do no work. Keep warnings, misfires and failures;
+    # jobs emit their own business summaries when something important happens.
+    logging.getLogger("apscheduler.executors").setLevel(logging.WARNING)
+    if configured:
         return logging.getLogger("news_agent")
 
     cleanup_log_dirs(log_dir, retention_days)
@@ -84,5 +89,4 @@ def configure_logging(log_dir: Path, retention_days: int = 30) -> logging.Logger
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(formatter)
     root.addHandler(console)
-    root.setLevel(logging.INFO)
     return logging.getLogger("news_agent")

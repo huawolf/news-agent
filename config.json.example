@@ -93,9 +93,19 @@
         "request_timeout": 120,
         "max_retries": 2,
         "assets": [
-            {"asset_area": "GLOBAL", "asset": "ANT", "sectors": ["加密货币"]},
-            {"asset_area": "GLOBAL", "asset": "NVDA", "sectors": ["股票"]}
+            {"asset_area": "GLOBAL", "asset": "CRYPTO:ANT", "sectors": ["加密货币"]},
+            {"asset_area": "GLOBAL", "asset": "US:NVDA", "sectors": ["股票"]}
         ]
+    },
+    "futu_watchlist_news": {
+        "enabled": false,
+        "prompt": "prompts/futu_news_batch.md",
+        "minimum_cycle_minutes": 60,
+        "max_items_per_asset": 20,
+        "minimum_score": 81,
+        "request_timeout": 10,
+        "node_binary": "",
+        "symbol_map": {}
     },
     "delivery": {
         "timezone": "Asia/Shanghai",

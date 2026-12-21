@@ -22,6 +22,7 @@ from src.app_logging import configure_logging
 from src.config import get_mode, load_config
 from src.config import get_translation_config
 from src.config import get_future_signals_config
+from src.config import get_futu_watchlist_news_config
 from src.db.bootstrap import bootstrap, resolve_owner
 from src.db.session import dispose_engine
 from src.db.session import session_scope
@@ -223,6 +224,17 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                         owner=owner,
                         is_master=get_mode(app.state.config) == "master",
                     )
+                logger.info(
+                    "future-signal cycle completed assets=%s/%s inserted=%s "
+                    "duplicates=%s errors=%s",
+                    report.assets_succeeded,
+                    report.assets_total,
+                    report.inserted,
+                    report.duplicates,
+                    len(report.errors),
+                )
+                for error in report.errors:
+                    logger.warning("future-signal asset failed: %s", error)
                 if report.inserted_ids:
                     async def job() -> None:
                         with session_scope() as session:
@@ -236,6 +248,40 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                         await job()
             except Exception:  # noqa: BLE001 - preserve the service process
                 logger.exception("scheduled future-signal cycle failed")
+            finally:
+                lock.release()
+
+        async def futu_watchlist_news_job() -> None:
+            settings = get_futu_watchlist_news_config(app.state.config)
+            if (
+                not settings["enabled"]
+                or get_mode(app.state.config) != "master"
+            ):
+                return
+            lock = app.state.futu_watchlist_news_lock
+            if lock.locked():
+                return
+            await lock.acquire()
+            try:
+                report = await app.state.futu_watchlist_news_runtime.tick(
+                    app.state.config,
+                    is_master=True,
+                )
+                if report.inserted_ids:
+                    from src.push.runner import run_realtime_delivery, submit_delivery
+
+                    async def job() -> None:
+                        with session_scope() as session:
+                            await run_realtime_delivery(
+                                session,
+                                app.state.config,
+                                signal_ids=report.inserted_ids,
+                            )
+
+                    if not submit_delivery(job):
+                        await job()
+            except Exception:  # noqa: BLE001 - preserve the service process
+                logger.exception("scheduled Futu watchlist-news batch failed")
             finally:
                 lock.release()
 
@@ -329,6 +375,26 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                 if existing_job is not None:
                     existing_job.remove()
 
+            futu_watchlist_news = get_futu_watchlist_news_config(app.state.config)
+            if (
+                futu_watchlist_news["enabled"]
+                and get_mode(app.state.config) == "master"
+            ):
+                scheduler.add_job(
+                    futu_watchlist_news_job,
+                    "interval",
+                    minutes=1,
+                    id="futu_watchlist_news",
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=60,
+                )
+            else:
+                existing_job = scheduler.get_job("futu_watchlist_news")
+                if existing_job is not None:
+                    existing_job.remove()
+
         translation_settings = get_translation_config(app.state.config)
         if translation_settings["enabled"]:
             scheduler.add_job(
@@ -368,6 +434,10 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
     app.state.fetch_lock = asyncio.Lock()
     app.state.translation_lock = asyncio.Lock()
     app.state.future_signals_lock = asyncio.Lock()
+    app.state.futu_watchlist_news_lock = asyncio.Lock()
+    from src.futu_watchlist_news import FutuWatchlistNewsRuntime
+
+    app.state.futu_watchlist_news_runtime = FutuWatchlistNewsRuntime()
     app.state.fetch_state = {"status": "idle", "started_at": None, "report": None}
     app.mount(
         "/static",

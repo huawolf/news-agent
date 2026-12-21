@@ -395,6 +395,9 @@ class UserPreference(Base):
     language: Mapped[str] = mapped_column(String(8), default="", nullable=False)
     regions: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
     signal_settings: Mapped[Optional[dict]] = mapped_column(JSONType, nullable=True)
+    watchlist_initialized: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
 
@@ -414,6 +417,7 @@ class UserDelivery(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     realtime_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     schedule_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    watchlist_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     schedules: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
     push_limits: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)

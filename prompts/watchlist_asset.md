@@ -5,11 +5,13 @@ not return only one asset.
 
 ## Recognition scope
 
-- Extract explicitly mentioned stocks, ETFs, indices, crypto assets, and commodities.
+- Extract explicitly mentioned stocks, ETFs, indices, crypto assets, commodities, and
+  standard macro series.
   When a company is named by its full name or a common short name without a ticker,
   return the standard ticker if you can identify it reliably and unambiguously.
-- Examples: `NVIDIA` -> `NVDA`; `Broadcom` -> `AVGO`; `Advanced Micro Devices` -> `AMD`;
-  `Micron Technology` -> `MU`; `Astera Labs` -> `ALAB`.
+- Examples: `NVIDIA` -> `US:NVDA`; `Broadcom` -> `US:AVGO`;
+  `Advanced Micro Devices` -> `US:AMD`; `Micron Technology` -> `US:MU`;
+  `Astera Labs` -> `US:ALAB`.
 - A company mention is an explicit mention of that company's stock. Do not miss assets
   earlier in a long paragraph, list, numbered list, or truncated input.
 - Ignore industries, investment styles, and broad themes such as "AI industry",
@@ -27,13 +29,21 @@ not return only one asset.
 
 Each item contains:
 
-- `asset`: One canonical symbol. Use uppercase English with no spaces, hyphens, `$`
-  prefix, or exchange suffix. Use the common ticker for stocks, ETFs, and crypto assets.
-  Use standard names for non-security commodities such as `CRUDEOIL`, `GOLD`, `SILVER`,
-  `COPPER`, `DXY`, `US10Y`, and `BRENT`. Use standard index names such as `NASDAQ100`,
-  `SP500`, `DJI`, and `PHLXSEMI`.
-- `asset_class`: Exactly one of `stock` (stocks, ETFs, indices), `crypto` (crypto assets
-  and tokens), or `commodity` (commodities).
+- `asset`: One canonical `MARKET:SYMBOL` identifier in uppercase English. Put the stock's
+  listing market before the colon. Use country/region market codes such as `US`, `HK`,
+  `CN`, `JP`, `KR`, `TW`, `SG`, `AU`, `GB`, `DE`, `FR`, `NL`, `CH`, or `CA`; never use
+  broker suffixes such as `-US` or `-HK` here. Examples: `US:NVDA`, `HK:02228`,
+  `CN:600519`, `JP:6806`, `KR:005930`. Hong Kong numeric codes are always padded to five
+  digits and China A-share codes are six digits.
+- Use asset-type namespaces for non-equity assets: `CRYPTO:BTC`, `CRYPTO:ETH`,
+  `COMMODITY:CRUDEOIL`, `COMMODITY:GOLD`, `COMMODITY:SILVER`, `COMMODITY:BRENT`,
+  `INDEX:SP500`, `INDEX:NASDAQ100`, `INDEX:DJI`, `INDEX:PHLXSEMI`, `MACRO:DXY`, and
+  `MACRO:US10Y`.
+- The market is the security's listing market. Do not infer it from the company's
+  headquarters or from a US depositary receipt when the source explicitly discusses another
+  listing. If the market or canonical symbol is uncertain, skip the asset.
+- `asset_class`: Exactly one of `stock` (stocks, ETFs, indices, macro series), `crypto`
+  (crypto assets and tokens), or `commodity` (commodities).
 - `aliases`: Company names, localized names, short names, and tickers from the source
   text. Preserve both English and localized forms, deduplicate them, and do not repeat
   `asset` itself.
@@ -46,8 +56,10 @@ Return only a JSON object with no Markdown or explanation:
 
 {
   "assets": [
-    {"asset": "NVDA", "asset_class": "stock", "aliases": ["NVIDIA"]},
-    {"asset": "AVGO", "asset_class": "stock", "aliases": ["Broadcom"]}
+    {"asset": "US:NVDA", "asset_class": "stock", "aliases": ["NVIDIA", "NVDA"]},
+    {"asset": "US:AVGO", "asset_class": "stock", "aliases": ["Broadcom", "AVGO"]},
+    {"asset": "HK:00700", "asset_class": "stock", "aliases": ["腾讯控股", "Tencent"]},
+    {"asset": "CRYPTO:BTC", "asset_class": "crypto", "aliases": ["Bitcoin", "比特币"]}
   ]
 }
 

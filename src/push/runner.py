@@ -158,6 +158,7 @@ async def deliver_to_user(
         regions=target.get("regions"),
         directions=target.get("directions"),
         include_github=include_github,
+        watchlist_only=bool(target.get("watchlist_only")),
     )
     digest["trigger"] = trigger
     if not has_content(digest):
