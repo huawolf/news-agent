@@ -20,7 +20,8 @@
 | Database ownership | Separate configured DSN and schema | Master needs PostgreSQL; slaver defaults to SQLite. Membership lookup uses a separate DSN. |
 | Dedup shape | URL plus application-level BM25 | Runs before scoring on both local collection and master reporting. |
 | Dedup adjudication | Fully automatic, no review queue | URL or high-threshold BM25 decides; records go to `dedup_duplicate` and logs. |
-| Event-level dedup | Inject the latest 100 high-score titles and let the LLM omit duplicates | Catches rewrites that URL and BM25 miss; omitted items count as duplicates. |
+| Event-level dedup and quality gate | OpenRouter Decisions API with `typesafe/jev-1.16` | Runs before scoring, compares the current batch with the latest 100 high-score titles, and removes duplicates plus aggregate, empty, or non-actionable items. |
+| AI outage policy | Shared retry controller with Lark alerts | Decision and scoring failures wait 60 seconds, alert every three failures, and pause processing after nine consecutive failures. Grok future-signal calls use the same thresholds with an independent counter and pause marker. |
 | Asset representation | LLM strings, no asset table | Avoids master-data maintenance; the cost is strict spelling rules and normalization. |
 | Direction | One enum per signal | Enough for grouping and filtering without a full structured signal schema. |
 | Asset spelling | Uppercase English plus deterministic normalization and non-ASCII discard | `assets` is a matching key; multiple spellings would split one entity. |
@@ -32,9 +33,10 @@
 | Chinese tokenization | `jieba` exact mode, hard dependency | Handles mixed text; storage-time tokenization keeps queries reproducible. |
 | BM25 | Application implementation shared by both modes | Avoids incompatible `ts_rank_cd` and FTS5 scores and extra database extensions. |
 | Title weighting | Separate title and content search columns | Title relevance is higher; default weight is 3.0. |
-| Fetch cadence | Existing APScheduler, default 60 minutes | No new scheduler; signal freshness is measured in hours. |
-| Future-signal mining | Local daily xAI Responses API job, default 06:00 | Uses `grok-4.3` with web search, accepts plausible evidence-based paths to roughly a 2% move, writes normal `signal` rows directly, skips translation and LLM scoring, and uses `event_at` only for the Future Events view. |
-| Futu watchlist news | Master-only APScheduler batch, one asset per minute | Snapshots the stock watchlist union, fetches Top 20 with an anonymous Futu session, filters old items with process-memory watermarks, and sends fresh batches through `futu_news_batch.md` before the normal dedup, translation, persistence and delivery path. |
+| Fetch cadence | Existing APScheduler; regular fetch every 60 minutes and GitHub Trending daily at 00:00 UTC | Independent triggers keep the repository cache alive when the regular fetch is paused. |
+| GitHub Trending | Master-only daily cache job | `schedule.github_trending.enabled` exclusively controls the pipeline. It uses `github_score_batch.md`, reuses adapter and bilingual scoring infrastructure, and remains outside the signal table. |
+| Future-signal mining | Local daily xAI Responses API job, default 06:00 | Uses `grok-4.3` with web search, accepts plausible evidence-based paths to roughly a 2% move, writes normal `signal` rows directly, skips ordinary LLM scoring, and uses `event_at` only for the Future Events view. |
+| Futu watchlist news | Master-only APScheduler batch, one asset per minute | Snapshots the stock watchlist union, fetches Top 20 with an anonymous Futu session, filters old items with process-memory watermarks, and sends fresh entries through the standard collection pipeline for deterministic dedup, the decision gate, bilingual scoring, persistence and delivery. |
 | Push cadence | One delivery queue drained by one worker | Every target is sent one after another; a slow webhook never overlaps another message. |
 | Per-user schedule | One per-minute scan instead of one cron job per user | Users sit on different timezones; a scan is simpler than a scheduler entry per person. |
 | Push history | `signal_push` and `github_push` keyed by `target_id` | Two channels must not suppress each other's signals. |
@@ -56,7 +58,7 @@
 | Reporter name | Stable random `display_name`, editable | Never exposes email or phone; no extra source-tracking state. |
 | High-score rate | `score >= 60 AND final_score > 80` over all scored rows; recent 10 require a full sample | Matches reader perception and prevents low-quality submissions from inflating a rate. |
 | Reporter history | Complete public history, outside the seven-day window | Reputation should not be truncated; hidden rows remain excluded. |
-| Daily quota | 100 scored candidates per reporter per quota day, reserved atomically after URL dedup | Bounds shared LLM spend without silently truncating a request. |
+| Daily quota | 100 scored candidates per reporter per quota day | URL duplicates, decision-gate duplicates and low-quality inputs consume no scoring slots. The quota bounds downstream scoring volume. |
 | Per-item fault tolerance | One invalid item enters `rejected`; the rest persist | A dirty item must not discard 200 valid signals. |
 | Disconnect policy | No pending report queue; abandon gaps older than 24 hours | Simple operation; the cost is that offline-only signals do not reach the shared pool. |
 | RSS fetching | ETag and Last-Modified conditional requests | Pure bandwidth and parsing savings; fingerprints persist in `fetch_source`. |
@@ -82,11 +84,12 @@ Implemented:
 - `master` and `slaver` modes, Alembic schema migrations, startup bootstrap, idempotent seed import, shared SQLAlchemy models, and PostgreSQL/SQLite backend selection. Master requires a DSN; slaver defaults to SQLite.
 - One-command schema upgrade for both backends: `python -m src.main migrate` upgrades to head, creates the backend indexes and imports the seed. The installers run it before the service is registered, the reported revision comes from the instance's own schema, and a failure prints a redacted diagnostic instead of a traceback.
 - Anonymous portal, JWT-protected master APIs, loopback-only slaver console, time-window sync, MCP Streamable HTTP reporting, UTC storage, and browser-local time display.
-- RSS, Feed-page, and built-in adapter collection through the existing fetch scheduler. Local collection pre-deduplicates before scoring and rechecks before persistence. MCP reporting translates when needed, deduplicates, scores, and rechecks.
+- RSS, Feed-page, and built-in signal-adapter collection through the existing fetch scheduler, plus the separate daily GitHub Trending cache job. Both local collection and queued MCP reports run URL/BM25 checks and the JEV decision gate before scoring, then score survivors and recheck before persistence.
 - RSS conditional requests, Feed-page cursors, application-level BM25, and database-specific candidate recall.
-- Bilingual display layers and a master translation worker. Assets and sectors remain language-independent.
-- Local `grok-4.3` future-signal mining with web search, prompt duplicate memory, bilingual direct writes, score 100, normal deduplication/search/display/delivery, and the Future Events channel.
-- Opt-in Futu watchlist-news batching with a single master scheduler job, one asset per minute, in-memory batch and news cursors, anonymous WAF handling, Top-20 fetching, dedicated directional filtering, normal signal persistence and delivery.
+- Bilingual display fields produced inside the scoring call. Master stores the main locale in `signal` and the complementary locale in `signal_translation`, while GitHub caches both locales directly. Assets and sectors remain language-independent. Legacy translation tables remain readable, but no active pipeline schedules a translation worker.
+- Decision and scoring calls share a retry guard. Each failure logs a structured traceback to `app.log` and `audit.log`, sends a Lark alert at failures 3, 6 and 9, and pauses subsequent processing at failure 9 until the service is restarted.
+- Local `grok-4.3` future-signal mining with web search, prompt duplicate memory, bilingual direct writes, score 100, normal deduplication/search/display/delivery, and the Future Events channel. Grok failures use an independent 60-second retry, Lark alert and pause controller.
+- Opt-in Futu watchlist-news batching with a single master scheduler job, one asset per minute, in-memory batch and news cursors, anonymous WAF handling, Top-20 fetching, and full reuse of the standard signal pipeline.
 - Reporter aliases, public profiles, overall and last-10 high-score rates, complete public history, the `score >= 60` visibility floor, hidden rows, and a per-reporter daily scoring quota.
 - Separate yield intake and a read-only portal channel. Yield rows never mix with signals.
 - Responsive portal and console layouts: single-column signal cards on phones, card-style yield rows, wrapping source links, stacked console forms, and viewport-safe reporter/settings overlays.
@@ -95,7 +98,7 @@ Implemented:
 - Market-qualified asset IDs: prompts, configuration normalization, watchlists, signals, MCP reporting, search and Futu adapters share uppercase `MARKET:SYMBOL` identifiers such as `US:NVDA`, `HK:02228`, `CN:600519`, `JP:6806`, `CRYPTO:BTC`, and `COMMODITY:GOLD`. Migration `0029` converts existing rows and merges duplicate watchlist spellings.
 - Per-user upload API keys: a user creates, renames, copies and deletes keys in the settings page. The creating browser stores the secret locally for later copying, while master stores only a SHA-256 hash. A key authenticates that user's MCP uploads exactly like their manai-pic JWT. The shared `REPORTER_KEY` is removed; every upload belongs to a named user.
 - MCP signal uploads join the latest server batch. The server creates a batch id when the first upload arrives in an empty database and ignores client-supplied batch ids.
-- MCP uploads use a Unix timestamp for `published_at` and do not send language or keyword fields. Master detects the source locale and creates both Chinese and English variants, including keywords for both languages. The same localization path is used for master-collected signals.
+- MCP uploads use a Unix timestamp for `published_at` and do not send language or keyword fields. Master scores each item once and directly persists Chinese and English titles, summaries, and keywords. The same bilingual scoring path is used for master-collected signals.
 
 Known limitations:
 

@@ -23,6 +23,7 @@ ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("src.master_mcp", ("app", "mcp")),
     ("src.report_queue", ("app", "mcp")),
     ("src.report_worker", ("app", "mcp")),
+    ("src.ai_failure_guard", ("app", "audit")),
     ("src.audit", ("app", "audit")),
 )
 

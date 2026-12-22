@@ -16,7 +16,12 @@
     },
     "schedule": {
         "fetch_enabled": true,
-        "fetch_interval_minutes": 60
+        "fetch_interval_minutes": 60,
+        "github_trending": {
+            "enabled": true,
+            "cron": "0 0 * * *",
+            "timezone": "UTC"
+        }
     },
     "filter": {
         "min_score": 60,
@@ -59,25 +64,35 @@
         "request_timeout": 240,
         "max_prompt_chars": 300000,
         "max_concurrent_batches": 3,
-        "batch_retry_delay_seconds": 300,
-        "batch_max_retries": 1,
-        "batch_consecutive_failure_threshold": 3,
         "prompts": {
-            "translate_signal": "prompts/translate_signal.md",
             "score_batch": "prompts/score_batch.md",
+            "github_score_batch": "prompts/github_score_batch.md",
             "immediate_push": "prompts/immediate_push.md",
             "digest": "prompts/digest.md",
-            "section_github": "prompts/section_github.md",
             "insights": "prompts/insights.md",
             "watchlist_asset": "prompts/watchlist_asset.md"
         }
     },
-    "translation": {
+    "decision": {
         "enabled": true,
-        "concurrency": 4,
-        "max_retry": 3,
-        "batch_size": 10,
-        "interval_minutes": 10
+        "model": "typesafe/jev-1.16",
+        "endpoint": "https://openrouter.ai/api/alpha/decisions",
+        "apiKeyName": "OPENROUTER_API_KEY",
+        "prompt": "prompts/decision.md",
+        "request_timeout": 180,
+        "batch_size": 100,
+        "recent_titles_limit": 100,
+        "min_keep_confidence": 0.5
+    },
+    "failure_control": {
+        "retry_delay_seconds": 60,
+        "alert_after_failures": 3,
+        "pause_after_alerts": 3,
+        "lark": {
+            "enabled": true,
+            "apiKeyName": "FEISHU_WEBHOOK_URL",
+            "request_timeout": 30
+        }
     },
     "future_signals": {
         "enabled": true,
@@ -91,7 +106,6 @@
         "max_events_per_asset": 5,
         "max_concurrent_requests": 1,
         "request_timeout": 120,
-        "max_retries": 2,
         "assets": [
             {"asset_area": "GLOBAL", "asset": "CRYPTO:ANT", "sectors": ["加密货币"]},
             {"asset_area": "GLOBAL", "asset": "US:NVDA", "sectors": ["股票"]}
@@ -99,10 +113,8 @@
     },
     "futu_watchlist_news": {
         "enabled": false,
-        "prompt": "prompts/futu_news_batch.md",
         "minimum_cycle_minutes": 60,
         "max_items_per_asset": 20,
-        "minimum_score": 81,
         "request_timeout": 10,
         "node_binary": "",
         "symbol_map": {}

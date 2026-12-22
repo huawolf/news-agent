@@ -32,14 +32,14 @@ BM25 never uses PostgreSQL `ts_rank_cd` or SQLite FTS5 `bm25()`. Those score dif
 |---|---|---|
 | `signal` | Core signal record shared by news and locally mined future signals. | `id`; nullable unique `url`; `url_hash`; `source_urls`; main-locale `title`, `summary`, `keywords`; source-language or generated `content`; search columns; `source_name`; `published_at`; `first_seen_at`; `batch_id`; `score`; `final_score`; `sectors`; `assets` as canonical `MARKET:SYMBOL` IDs; `direction`; `region`; `signal_type` (`news` or `future`); `asset_area`; `event_at`; `event_precision` (`date` or `second`); `origin`; `reported_by`; `is_github`. |
 | `signal_translation` | Localized display layer for one signal. | `id`; `signal_id` with cascade delete; `locale`; localized title, summary, content, keywords, and search columns; `status`; `retry_count`; `last_error`; timestamps; unique `(signal_id, locale)`. |
-| `github_translation` | Localized display layer for a cached GitHub repository. | Composite key `(url, locale)`; `full_name`; localized `name` and `description`; `status`; `retry_count`; `last_error`; timestamps. No foreign key to `signal`. |
+| `github_translation` | Legacy localized display rows for pre-upgrade GitHub cache entries. | Composite key `(url, locale)`; `full_name`; localized `name` and `description`; `status`; `retry_count`; `last_error`; timestamps. No foreign key to `signal`. Active cache writes no longer enqueue rows here. |
 | `sync_state` | Slaver pull cursors. | Singleton row; `scope = pull`; `last_pulled_at`; `last_translation_pulled_at`; `last_success_at`; `last_failure_at`. |
 | `watchlist` | Followed assets. | `id`; `owner`; `asset` as a canonical `MARKET:SYMBOL` ID; `asset_class`; `aliases`; `created_at`; unique `(owner, asset)`. Master uses `public` as the shared template and anonymous list, and `user:<id>` for each user's independently maintained copy; slaver uses `user:0`. First authenticated use copies `public` into `user:<id>` only when that user has no existing rows. |
 | `sector` | Configurable display grouping. | `id`; unique `name`; `keywords`; `sort_weight`; `enabled`; `sort_order`. |
 | `fetch_source` | Unified source registry. | `id`; `owner`; `kind`; `key`; `title`; `xml_url`; `enabled`; `params`; `etag`; `last_modified`; `last_fetched_at`; `last_error_at`; unique `(owner, kind, key)`. |
 | `yield_pool` | Latest raw yield snapshot. | `id`; `pool_name`; `url`; `reference`; `protocol`; `chain`; `tvl_usd`; `apy_30d`; `apy_today`; `expiry_date`; `reporter`; `recorded_at`; unique `(pool_name, chain, protocol)`. |
 | `peer_sync_state` | Master-side observation of each slaver. | `user_id`; `last_pulled_at`; `last_success_at`; `last_failure_at`; `updated_at`. |
-| `github_cache` | Latest GitHub Trending snapshot. | Singleton `id = latest`; `payload` JSON list; `fetched_at`. |
+| `github_cache` | Latest GitHub Trending snapshot. | Singleton `id = latest`; `payload` JSON list with main-locale display fields and scorer-produced `*_zh` / `*_en` variants; `fetched_at`. |
 | `github_push` | Repositories that appeared in a sent digest. | Composite key `(target_id, url)`; `full_name`; `pushed_at`. The history is per push target. |
 | `signal_push` | Signals that appeared in a sent digest. | Composite key `(target_id, signal_id)`; `url_hash`; `title`; `section`; `locale`; `pushed_at`. No suppression window. The history is per push target, so two channels never suppress each other. |
 | `app_state` | Instance runtime marker. | Singleton; `seed_version`, displayed in the backoffice only. |
@@ -56,7 +56,7 @@ BM25 never uses PostgreSQL `ts_rank_cd` or SQLite FTS5 `bm25()`. Those score dif
 
 `signal` has a unique nullable URL, indexes on `url_hash`, `published_at`, `score`, `final_score`, `batch_id`, `first_seen_at`, `(origin, first_seen_at)`, `(region, first_seen_at)`, `(reported_by, first_seen_at)`, and `(signal_type, event_at)`, plus the portal order index `(batch_id, final_score, first_seen_at, id)` and PostgreSQL GIN indexes on `assets` and `sectors`.
 
-Future signals use the same table and `signal_type = future`. They carry `event_at` plus `event_precision`, allowing either a date-only event or a second-level timestamp, the configured `asset_area`, and configured sector names intersected with the enabled `sector` table. `asset_area` uses the existing `GLOBAL`, `CN`, `JP`, or `EU` values. `signal_translation` supplies the complementary language directly, including content, and is marked completed so the translation worker skips it.
+Future signals use the same table and `signal_type = future`. They carry `event_at` plus `event_precision`, allowing either a date-only event or a second-level timestamp, the configured `asset_area`, and configured sector names intersected with the enabled `sector` table. `asset_area` uses the existing `GLOBAL`, `CN`, `JP`, or `EU` values. `signal_translation` stores the complementary language returned directly by the future-signal model and is marked completed.
 
 The feed-order, `first_seen_at`, and `(region, first_seen_at)` indexes are partial on `score >= 60` for both PostgreSQL and SQLite. The reporter index is full because hidden rows still count toward the high-score-rate denominator. Candidate-recall indexes cover visible rows only: trigram GIN on `title_search` and `content_search` in PostgreSQL, and an FTS5 virtual table in SQLite. The unique URL index remains full-table so a hidden row still blocks the same URL from being scored again.
 
@@ -124,16 +124,17 @@ The main table stores `title`, `summary`, `keywords`, `title_search`, `summary_s
 
 `content` is always the collected source language and is never translated. `content` and `content_search` stay unchanged in every locale. Only display fields are localized.
 
-Proper nouns such as company names, product names, asset names, and model names remain in their original form during translation. The translation prompt applies only to translatable natural-language content; preserving a proper noun is not considered language mixing.
+Proper nouns such as company names, product names, asset names, and model names remain in their original form in both generated languages. Localization applies only to natural-language display content; preserving a proper noun is not considered language mixing.
 
 Write routing:
 
-- A signal newly collected by master writes the main language to `signal` and creates `pending` rows for every other `content_languages` locale.
-- A reported signal whose `source_language` equals the main language writes directly to `signal` and queues the other locales.
-- A reported signal in another language is translated into the main language before scoring. Scoring regenerates title, summary, and keywords in the main language. The reporter's original title, summary, and `source_keywords` are written directly to that locale's `signal_translation` with `status = completed`; they are not translated back again.
-- A translation failure rejects the whole item (`untranslated: item`). Partial mixed-language writes are not allowed.
+- The scoring model returns `title_zh`, `title_en`, `summary_zh`, `summary_en`, `keywords_zh`, and `keywords_en` in the same JSON response.
+- Master writes the configured main locale to `signal` and writes the complementary locale to `signal_translation` with `status = completed`.
+- Both locally collected and MCP-reported signals follow this route. The submitted source text is scoring input, not a separately preserved translation row.
+- Legacy `pending` and `failed` rows remain readable as fallback data, but active collection and reporting paths no longer create queued translation work.
+- The complementary locale is optional for compatibility with responses from older models. When it is absent, the signal remains visible and the target-locale read falls back to the main table with `fallback: true`.
 
-Translation workers process `pending` rows in batches with bounded concurrency. Failures retry up to `translation.max_retry`, then become `failed`. Pending and failed rows do not filter a signal out of lists: reading falls back to the main table and returns `fallback: true`.
+The legacy translation worker code remains available for compatibility and explicit maintenance, but it is not scheduled by the application. New scoring and GitHub cache paths do not enter it.
 
 Reading and search:
 
@@ -144,7 +145,7 @@ Reading and search:
 - Queries use the same tokenizer as ingestion, take the first five non-stopword tokens, and require token AND across searchable columns.
 - If every token is removed as a stopword, the query degrades to a substring match, never to matching every row.
 
-BM25 deduplication always uses only `title_search + content_search`. Translation fields and summary/keyword search columns do not enter BM25.
+BM25 deduplication always uses only `title_search + content_search`. Localized fields and summary/keyword search columns do not enter BM25.
 
 ---
 

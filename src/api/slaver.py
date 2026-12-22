@@ -36,6 +36,7 @@ from src.assets import normalize_asset, normalize_assets
 from src.membership import enrich_membership
 from src.regions import parse_region_filter
 from src.db.session import session_scope
+from src.github_display import localize_github_item
 from src.translation import resolve_locale
 from src.watchlist_summary import watchlist_asset_summary
 
@@ -198,13 +199,21 @@ def public_sectors() -> dict:
 
 
 @router.get("/api/server/github-trending")
-def github_trending() -> dict:
+def github_trending(request: Request, locale: str | None = None) -> dict:
+    config = request.app.state.config
+    content_locale = resolve_locale(locale, config)
+    main_locale = get_output_language(config)
     with session_scope() as session:
         row = session.get(GithubCache, "latest")
+        items = list(row.payload or []) if row else []
         return {
             "found": row is not None,
-            "items": list(row.payload or []) if row else [],
+            "items": [
+                localize_github_item(item, content_locale, main_locale)
+                for item in items
+            ],
             "fetched_at": row.fetched_at.isoformat() if row else None,
+            "locale": content_locale,
         }
 
 

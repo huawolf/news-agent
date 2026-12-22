@@ -44,10 +44,10 @@ from starlette.types import Receive, Scope, Send
 from src.auth import AuthError, Identity, extract_bearer, project, verify_token
 from src.api_keys import looks_like_api_key
 from src.config import (
+    get_failure_control_config,
     get_mcp_config,
     get_output_language,
     get_report_config,
-    get_translation_config,
 )
 from src.db.repositories import (
     ENERGY_REPORT_NEW,
@@ -56,7 +56,7 @@ from src.db.repositories import (
     find_user_api_key,
     insert_signal,
     record_energy,
-    recent_titles_for_dedup,
+    recent_titles_for_decision,
     reserve_scoring_slots,
     scoring_usage,
     touch_user_api_key,
@@ -64,6 +64,11 @@ from src.db.repositories import (
 )
 from src.db.session import refresh_sqlite_fts, session_scope
 from src.db.models import Signal
+from src.decision import (
+    DECISION_DUPLICATE,
+    DECISION_LOW_QUALITY,
+    decide_entries,
+)
 from src.dedup.pipeline import apply as apply_dedup
 from src.dedup.pipeline import apply_url_duplicate
 from src.dedup.pipeline import prepare_candidate
@@ -72,12 +77,7 @@ from src.llm import SCORED_FLAG, normalize_assets
 from src.pipeline import classify_scored_entry, slaver_origin
 from src.quotas import quota_payload, quota_window
 from src.ranking import calculate_final_score
-from src.translation import (
-    detect_content_locale,
-    queue_missing_translations,
-    store_reported_translation,
-    translate_items,
-)
+from src.translation import store_scored_translations
 
 logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger("src.audit.report")
@@ -552,24 +552,18 @@ async def upsert_yield_pools(
         "rejected": [],
     }
 
+
 async def score_reported(
     entries: List[Dict],
     config: Dict,
-) -> tuple[List[Dict], set[str]]:
-    """Re-score on master and mark entries omitted by the model as duplicates.
-
-    The scoring prompt removes duplicate items from the response instead of
-    returning a marker. ``score_batch`` still returns one merged entry per input
-    so correlation is preserved, but an entry without ``SCORED_FLAG`` means the
-    model omitted it as a duplicate. The caller counts it as a duplicate rather
-    than persisting or rejecting it.
-    """
+) -> List[Dict]:
+    """Re-score decision-approved entries on master."""
     from src.llm import score_batch
 
     if not entries:
-        return [], set()
+        return []
 
-    # Load the small prompt context in one short transaction. The LLM call must
+    # Load enabled sectors in one short transaction. The LLM call must
     # not keep that transaction, or any row locks it acquired, open.
     with session_scope() as session:
         sectors = enabled_sector_specs(session)
@@ -577,88 +571,15 @@ async def score_reported(
             raise RuntimeError(
                 "no enabled sector in the sector table; run the seed first"
             )
-        duplicate_titles = recent_titles_for_dedup(
-            session, min_final_score=80.0, limit=100
-        )
     scored, errors = await score_batch(
-        entries, config.get("llm") or {}, sectors, duplicate_titles
+        entries,
+        config.get("llm") or {},
+        sectors,
+        failure_policy=get_failure_control_config(config),
     )
     for message in errors:
         logger.warning("report scoring error: %s", message)
-    return scored, {item["id"] for item in duplicate_titles}
-
-
-async def translate_reported(
-    entries: List[Dict],
-    config: Dict,
-) -> Dict[int, Dict]:
-    """Render reported text into the master's main locale.
-
-    A slaver speaks one language; the main ``signal`` table speaks the master's
-    ``output_language``. Without this step a Chinese report would land an
-    English-language row whose title is Chinese — the exact mixed-language row
-    the scoring prompt was changed to prevent.
-
-    This runs before dedup on purpose: ``title_search`` is what BM25 compares,
-    and a Chinese candidate would never match the English pool it shares.
-
-    One call covers a batch because the translation prompt already takes an
-    ``items`` array. Positions in the returned map line up with ``entries``;
-    a position the model dropped is simply absent, and the caller rejects it.
-
-    A failed chunk is logged and dropped instead of raised: one bad LLM
-    response must not fail the whole report, and the affected items come back
-    as ``untranslated: item`` like any other miss.
-
-    The slaver's original text is left untouched on each entry — it becomes the
-    source-locale translation, so translating it again would be wasted work.
-    """
-    main_locale = get_output_language(config)
-    other_locale = "en" if main_locale == "zh" else "zh"
-    positions = list(range(len(entries)))
-
-    batch_size = max(1, int(get_translation_config(config)["batch_size"]))
-    translated: Dict[int, Dict] = {}
-    grouped: Dict[str, List[int]] = {"zh": [], "en": []}
-    for index in positions:
-        locale = detect_content_locale(
-            f"{entries[index].get('title', '')} {entries[index].get('summary', '')}"
-        )
-        grouped[locale].append(index)
-
-    for source_language, locale_positions in grouped.items():
-        target_locale = other_locale if source_language == main_locale else main_locale
-        for start in range(0, len(locale_positions), batch_size):
-            chunk = locale_positions[start : start + batch_size]
-            try:
-                results = await translate_items(
-                    [
-                        {
-                            "link": entries[index].get("link", ""),
-                            "title": entries[index].get("title", ""),
-                            "summary": entries[index].get("summary", ""),
-                        }
-                        for index in chunk
-                    ],
-                    target_locale,
-                    config,
-                    source_language=source_language,
-                )
-            except Exception as error:  # noqa: BLE001 - per-chunk isolation
-                logger.warning(
-                    "report translation failed size=%d locale=%s error=%s",
-                    len(chunk),
-                    target_locale,
-                    error,
-                )
-                continue
-            for index in chunk:
-                result = results.get(entries[index].get("link") or "")
-                if result is not None:
-                    result["source_locale"] = source_language
-                    result["target_locale"] = target_locale
-                    translated[index] = result
-    return translated
+    return scored
 
 
 def _signal_values(
@@ -720,19 +641,20 @@ async def store_reported(
 
     Invariants held here (§6.3): ``received == inserted + hidden + duplicates +
     len(rejected)`` and ``energy_credited == inserted``.  Hidden rows are stored
-    so the reporter's high-score denominator is complete, but they never get a
-    translation, energy credit or place in the portal.
+    so the reporter's high-score denominator is complete, but they never get
+    energy credit or a place in the portal. Their scorer-produced bilingual
+    fields follow the same persistence path as visible rows.
 
     Each item runs inside a savepoint. A single failure must not roll back the
     items already written — and because the whole batch shares one outer
     transaction, the savepoint is what keeps that guarantee true.
 
-    A reported signal lands in the main table in the master's main locale. If
-    the slaver spoke another locale, its own text becomes that locale's
-    completed translation row; otherwise every configured target locale is
-    queued for the translation worker.
+    A reported signal lands in the main table in the master's main locale. The
+    scoring response already contains both locales, so the complementary
+    display fields are written directly as completed localization rows.
     """
     now = datetime.now(timezone.utc)
+    main_locale = get_output_language(config)
     origin = slaver_origin(identity.owner)
     user_id = identity.user_id
 
@@ -775,28 +697,17 @@ async def store_reported(
                 )
                 session.flush()
                 refresh_sqlite_fts(session, [row.url_hash])
+                store_scored_translations(
+                    session,
+                    row.id,
+                    prepared,
+                    main_locale=main_locale,
+                )
                 stored_ids.append(row.id)
                 if entry.get("_hidden"):
                     hidden += 1
                     hidden_ids.append(row.id)
                 else:
-                    source = entry.get("source_translation")
-                    if isinstance(source, dict) and source.get("locale"):
-                        store_reported_translation(
-                            session,
-                            row.id,
-                            str(source["locale"]),
-                            {
-                                "title": source.get("title") or "",
-                                "summary": source.get("summary") or "",
-                                # The slaver's own keywords: master rescoring
-                                # produced the main-locale ones and those must not
-                                # leak into the source-locale row.
-                                "keywords": source.get("keywords") or [],
-                            },
-                        )
-                    else:
-                        queue_missing_translations(session, [row.id], config)
                     record_energy(
                         session, user_id, EVENT_REPORT_NEW, ENERGY_REPORT_NEW, row.id
                     )
@@ -869,10 +780,9 @@ async def report_signals(items: list, ctx: Context, config: Dict) -> Dict[str, A
     model parameter would make the SDK wrap the payload (``{"payload": {...}}``)
     and one invalid item would fail the entire array.
 
-    This tool deliberately performs no translation, deduplication or LLM
-    scoring. A separate worker owns that slow path, so an MCP request cannot
-    hold a database transaction or the web event loop open while a model is
-    responding.
+    This tool deliberately performs no deduplication or LLM scoring. A separate
+    worker owns that slow path, so an MCP request cannot hold a database
+    transaction or the web event loop open while a model is responding.
     """
     identity = identity_from_context(ctx)
     received = len(items or [])
@@ -1000,10 +910,10 @@ async def process_report_entry(
     user_id: str,
     entry: Dict,
 ) -> Dict[str, Any]:
-    """Translate, deduplicate, score, store and push one queued report item.
+    """Decision-filter, deduplicate, score and store one report item.
 
-    Database work is limited to short transactions. Translation and LLM calls
-    run without a session, so slow external responses cannot retain row locks.
+    Database work is limited to short transactions. LLM calls run without a
+    session, so slow external responses cannot retain row locks.
     """
     identity = Identity(user_id=str(user_id))
     entry = _queue_entry_payload(entry)
@@ -1068,35 +978,64 @@ async def process_report_entry(
             "quota": quota,
         }
 
-    translated = await translate_reported([entry], config)
-    result = translated.get(0)
-    if result is None:
-        raise RuntimeError("untranslated: item")
-    source_language = result["source_locale"]
-    target_language = result["target_locale"]
-    if source_language != target_language:
-        if source_language == get_output_language(config):
-            entry["source_translation"] = {
-                "locale": target_language,
-                "title": result.get("title") or "",
-                "summary": result.get("summary") or "",
-                "keywords": result.get("keywords") or [],
-            }
-        else:
-            entry["source_translation"] = {
-                "locale": source_language,
-                "title": result.get("source_title") or entry.get("title", ""),
-                "summary": result.get("source_summary") or entry.get("summary", ""),
-                "keywords": result.get("source_keywords") or [],
-            }
-            entry["title"] = result.get("title") or entry.get("title", "")
-            entry["summary"] = result.get("summary") or entry.get("summary", "")
-    else:
-        entry["source_translation"] = {
-            "locale": source_language,
-            "title": entry.get("title", ""),
-            "summary": entry.get("summary", ""),
-            "keywords": result.get("source_keywords") or [],
+    with session_scope() as session:
+        decision_history = recent_titles_for_decision(
+            session, min_final_score=80.0, limit=100
+        )
+    decided = await decide_entries(
+        [entry],
+        config,
+        recent_titles=decision_history,
+    )
+    if decided.errors:
+        raise RuntimeError("; ".join(decided.errors))
+    if not decided.outcomes:
+        raise RuntimeError("decision gate returned no outcome")
+    decision = decided.outcomes[0]
+    if decision.outcome == DECISION_DUPLICATE:
+        return {
+            **_queue_result_metadata(
+                entry,
+                "duplicate",
+                match_level="decision",
+                decided_by="jev",
+                reason="decision model identified an existing event",
+            ),
+            "received": 1,
+            "scored": 0,
+            "inserted": 0,
+            "hidden": 0,
+            "duplicates": 1,
+            "rejected": [],
+            "energy_credited": 0,
+            "inserted_ids": [],
+            "batch_id": "",
+            "quota": quota,
+        }
+    if decision.outcome == DECISION_LOW_QUALITY:
+        rejected.append(
+            _reject(
+                report_index,
+                str(entry.get("link") or ""),
+                "low_quality: decision model rejected the item",
+            )
+        )
+        return {
+            **_queue_result_metadata(
+                entry,
+                "rejected",
+                reason="low_quality: decision model rejected the item",
+            ),
+            "received": 1,
+            "scored": 0,
+            "inserted": 0,
+            "hidden": 0,
+            "duplicates": 0,
+            "rejected": rejected,
+            "energy_credited": 0,
+            "inserted_ids": [],
+            "batch_id": "",
+            "quota": quota,
         }
 
     score_key = entry.get("link") or f"urn:news-agent:signal:{uuid.uuid4().hex}"
@@ -1143,68 +1082,12 @@ async def process_report_entry(
             "quota": quota,
         }
 
-    scored, historical_ids = await score_reported([entry], config)
+    scored = await score_reported([entry], config)
     if not scored:
         raise RuntimeError("scoring returned no item")
     scored_entry = scored[0]
     if SCORED_FLAG in scored_entry and not scored_entry.get(SCORED_FLAG):
-        duplicate = True
-    elif scored_entry.get("is_duplicate") and (
-        not scored_entry.get("duplicate_of")
-        or str(scored_entry.get("duplicate_of") or "") in historical_ids
-    ):
-        duplicate = True
-    if duplicate:
-        duplicate_reason = "scoring model omitted the item as a duplicate"
-        if scored_entry.get("is_duplicate"):
-            duplicate_reason = "scoring model identified an existing duplicate"
-        with session_scope() as session:
-            reserved = reserve_scoring_slots(
-                session,
-                identity.user_id,
-                window.usage_date,
-                report_config["daily_limit_per_user"],
-                1,
-            )
-            quota = _quota_payload(session, identity.user_id, config, window)
-        if not reserved:
-            return {
-                **_queue_result_metadata(
-                    entry,
-                    "rejected",
-                    reason="quota_exceeded: daily scoring limit",
-                ),
-                "received": 1,
-                "scored": 0,
-                "inserted": 0,
-                "hidden": 0,
-                "duplicates": 0,
-                "rejected": rejected,
-                "energy_credited": 0,
-                "inserted_ids": [],
-                "batch_id": "",
-                "quota": quota,
-            }
-        return {
-            **_queue_result_metadata(
-                entry,
-                "duplicate",
-                match_level="scoring",
-                decided_by="llm",
-                duplicate_of=str(scored_entry.get("duplicate_of") or ""),
-                reason=duplicate_reason,
-            ),
-            "received": 1,
-            "scored": 0,
-            "inserted": 0,
-            "hidden": 0,
-            "duplicates": 1,
-            "rejected": [],
-            "energy_credited": 0,
-            "inserted_ids": [],
-            "batch_id": "",
-            "quota": quota,
-        }
+        raise RuntimeError("scoring response omitted the reported item")
 
     hidden, stored_score = classify_scored_entry(scored_entry)
     scored_entry["score"] = stored_score
@@ -1304,7 +1187,6 @@ async def process_report_entry(
                 if signal_details
                 else scored_entry.get("direction") or "neutral"
             ),
-            duplicate_of=str(scored_entry.get("duplicate_of") or ""),
         ),
         "received": 1,
         "scored": counters["inserted"] + counters["hidden"],
@@ -1481,9 +1363,8 @@ REPORT_SIGNALS_DESCRIPTION = (
     "each item needs title, content and source_name; url is optional and "
     "URL-less items are deduplicated with BM25 only. Items may carry summary, "
     "published_at, assets and direction. published_at is a Unix timestamp in "
-    "seconds. Master detects the source language, translates the signal into "
-    "both supported languages, and generates keywords for each language. "
-    "Scoring and sector "
+    "seconds. Master scores each signal once and generates Chinese and English "
+    "display fields plus keywords in both languages. Scoring and sector "
     "assignment are recomputed on master; unknown fields are ignored. Returns "
     "per-batch counters plus a 'rejected' list carrying the input index and a "
     "stable reason prefix."

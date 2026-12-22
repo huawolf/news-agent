@@ -12,8 +12,15 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from sqlalchemy import select
 from src.api.dependencies import admin_identity, current_identity, optional_identity
 from src.api.serializers import sector_item, signal_items, source_item, translation_item, watchlist_item, yield_pool_item
+from src.ai_failure_guard import AiProcessingPausedError, assert_processing_available
 from src.auth import Identity
-from src.config import get_content_languages, get_output_language, get_sync_config, MAX_PREFERENCE_CHARS
+from src.config import (
+    get_content_languages,
+    get_failure_control_config,
+    get_output_language,
+    get_sync_config,
+    MAX_PREFERENCE_CHARS,
+)
 from src.db.models import GithubCache, Sector, Signal, UserProfile
 from src.db.repositories import (
     dedup_stats,
@@ -53,6 +60,7 @@ from src.db.repositories import (
 )
 from src.db.session import session_scope
 from src.assets import normalize_asset, normalize_assets
+from src.github_display import localize_github_item
 from src.runtime import default_config_path, write_config_value
 from src.regions import parse_region_filter
 from src.translation import resolve_locale
@@ -365,11 +373,9 @@ def public_signal(request: Request, signal_id: str, locale: str | None = None) -
 def github_trending(request: Request, locale: str | None = None) -> dict:
     """Trending snapshot in the requested locale.
 
-    The cache payload is authored in the main locale (the scorer rewrites the
-    display name and the summary; the raw description stays as fallback).
-    Completed ``github_translation`` rows overlay the display name and the
-    summary for any other served locale. A repo still pending (or failed)
-    keeps the main-locale text — the same fallback rule as ``public_signals``.
+    New cache entries carry bilingual display text from the scoring call.
+    Legacy ``github_translation`` rows remain a read fallback for pre-upgrade
+    cache entries. A missing target locale keeps the main-locale text.
     """
     config = request.app.state.config
     content_locale = resolve_locale(locale, config)
@@ -382,14 +388,11 @@ def github_trending(request: Request, locale: str | None = None) -> dict:
                 session, [item.get("url") for item in items], content_locale
             )
             items = [
-                (
-                    {
-                        **item,
-                        "name": translations[item["url"]].name or item.get("name") or item.get("full_name"),
-                        "summary": translations[item["url"]].description or item.get("summary"),
-                    }
-                    if item.get("url") in translations
-                    else item
+                localize_github_item(
+                    item,
+                    content_locale,
+                    main_locale,
+                    legacy_translation=translations.get(item.get("url")),
                 )
                 for item in items
             ]
@@ -948,6 +951,11 @@ async def reclassify(request: Request, _: Identity = Depends(admin_identity), ho
     from src.regions import normalize_signal_region
     from src.db.repositories import enabled_sector_specs
 
+    try:
+        assert_processing_available("sector_reclassification")
+    except AiProcessingPausedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     with session_scope() as session:
         rows = list(session.scalars(select(Signal).where(Signal.first_seen_at >= cutoff).order_by(Signal.first_seen_at.asc())))
@@ -955,11 +963,15 @@ async def reclassify(request: Request, _: Identity = Depends(admin_identity), ho
             return {"accepted": True, "hours": hours, "reclassified": 0}
         known_sectors = enabled_sector_specs(session)
         allowed = {spec["name"] for spec in known_sectors}
-        scored, errors = await score_batch(
-            [{"link": row.url or "", "title": row.title, "content": row.content, "summary": row.summary, "source": row.source_name} for row in rows],
-            request.app.state.config.get("llm") or {},
-            known_sectors,
-        )
+        try:
+            scored, errors = await score_batch(
+                [{"link": row.url or "", "title": row.title, "content": row.content, "summary": row.summary, "source": row.source_name} for row in rows],
+                request.app.state.config.get("llm") or {},
+                known_sectors,
+                failure_policy=get_failure_control_config(request.app.state.config),
+            )
+        except AiProcessingPausedError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         for row, item in zip(rows, scored, strict=True):
             row.score = float(item.get("score") or row.score)
             # Reclassification writes straight to the row, so it has to repeat the

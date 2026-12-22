@@ -192,6 +192,7 @@
     "fetching": "正在抓取…",
     "fetchComplete": "抓取完成。",
     "fetchRunning": "正在执行完整采集流程，请稍候。",
+    "fetchPaused": "AI 处理已暂停。请排查 decision/LLM 后重启服务。",
     "recentFetchComplete": "最近一轮完成：新增 {{inserted}}，重复 {{duplicates}}。",
     "fetchFailed": "抓取失败。",
     "keyConfigured": "（密钥已配置）",

@@ -136,10 +136,9 @@ class Signal(Base):
 class SignalTranslation(Base):
     """One signal's display fields in a locale other than the main table's.
 
-    A row is created as ``pending`` when the signal lands and moves to
-    ``completed`` once the translation call returns; a failed translation keeps
-    the row so the portal can fall back to the main table and report
-    ``fallback: true`` rather than serving an empty title.
+    New active paths create a ``completed`` row directly from the scoring
+    model's bilingual response. Legacy ``pending`` and ``failed`` rows remain
+    readable and fall back to the main table with ``fallback: true``.
     """
 
     __tablename__ = "signal_translation"
@@ -319,8 +318,8 @@ class UserProfile(Base):
 class ReporterScoringUsage(Base):
     """How many candidates entered LLM scoring for one reporter/day.
 
-    The counter is reserved before translation and scoring, after the cheap URL
-    dedup gate.  Dates are local calendar dates in the configured quota
+    The counter is reserved before scoring, after the cheap URL dedup and
+    decision gates. Dates are local calendar dates in the configured quota
     timezone, not UTC dates, so "100 per day" matches the operator's clock.
     """
 
@@ -508,12 +507,11 @@ class SignalPush(Base):
 
 
 class GithubTranslation(Base):
-    """A cached GitHub repo's display text in a non-English locale.
+    """Legacy localized display text for a cached GitHub repository.
 
-    Like ``signal_translation`` but keyed by the repo URL: the trending cache
-    payload is locale-independent raw English text, and the portal serves the
-    same snapshot in every configured language. ``name`` is the localized
-    display name for the repo; ``full_name`` stays the raw identifier.
+    New cache entries carry bilingual text from ``github_score_batch.md`` and
+    no longer enqueue rows here. Existing completed rows remain a read fallback
+    for pre-upgrade cache entries. ``full_name`` stays the raw identifier.
     """
 
     __tablename__ = "github_translation"

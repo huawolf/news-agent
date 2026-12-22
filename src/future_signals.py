@@ -14,6 +14,10 @@ from typing import Dict, List, Optional, Sequence
 from sqlalchemy.orm import Session
 
 from src.assets import normalize_asset
+from src.ai_failure_guard import (
+    assert_future_signals_available,
+    retry_future_signal_call,
+)
 from src.config import (
     PROJECT_ROOT,
     get_content_languages,
@@ -198,27 +202,14 @@ async def _call_grok(
     }
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     timeout = aiohttp.ClientTimeout(total=settings["request_timeout"])
-    error: Optional[Exception] = None
-    for attempt in range(settings["max_retries"] + 1):
-        try:
-            async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-                async with session.post(url, headers=headers, json=payload) as response:
-                    if response.status in {429, 500, 502, 503, 504} and attempt < settings["max_retries"]:
-                        await asyncio.sleep(2**attempt)
-                        continue
-                    body = await response.text()
-                    if response.status != 200:
-                        raise RuntimeError(
-                            f"xAI API error {response.status}: {body[:500]}"
-                        )
-                    return _json_payload(_response_text(await response.json()))
-        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
-            error = exc
-            if attempt < settings["max_retries"]:
-                await asyncio.sleep(2**attempt)
-                continue
-            break
-    raise RuntimeError(str(error or "xAI request failed"))
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+        async with session.post(url, headers=headers, json=payload) as response:
+            if response.status != 200:
+                body = await response.text()
+                raise RuntimeError(
+                    f"xAI API error {response.status}: {body[:500]}"
+                )
+            return _json_payload(_response_text(await response.json()))
 
 
 def _event_at(value: object) -> tuple[Optional[datetime], str]:
@@ -369,7 +360,8 @@ async def run_future_signal_cycle(
     is_master: bool,
     now: Optional[datetime] = None,
 ) -> FutureSignalReport:
-    """Mine and persist future signals without translation or LLM scoring."""
+    """Mine and persist bilingual future signals without ordinary LLM scoring."""
+    assert_future_signals_available("future_signals")
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     settings = get_future_signals_config(config)
     report = FutureSignalReport(assets_total=len(settings["assets"]))
@@ -394,20 +386,25 @@ async def run_future_signal_cycle(
 
     async def discover(item: Dict) -> tuple[Dict, Optional[Dict], str]:
         async with semaphore:
-            try:
-                result = await _call_grok(
-                    _render_prompt(
-                        config,
-                        asset_area=item["asset_area"],
-                        asset=item["asset"],
-                        now=now,
-                        existing=existing_by_asset[item["asset"]],
-                    ),
-                    config=config,
-                )
-                return item, result, ""
-            except Exception as exc:  # noqa: BLE001 - one asset must not stop the rest
-                return item, None, str(exc)
+            prompt = _render_prompt(
+                config,
+                asset_area=item["asset_area"],
+                asset=item["asset"],
+                now=now,
+                existing=existing_by_asset[item["asset"]],
+            )
+            result = await retry_future_signal_call(
+                stage="future_signals",
+                operation="grok_api",
+                config=config,
+                call=lambda: _call_grok(prompt, config=config),
+                context={
+                    "asset_area": item["asset_area"],
+                    "asset": item["asset"],
+                    "model": settings["model"],
+                },
+            )
+            return item, result, ""
 
     responses = await asyncio.gather(*(discover(item) for item in settings["assets"]))
     main_locale = get_output_language(config)

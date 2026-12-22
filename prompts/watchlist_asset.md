@@ -12,6 +12,12 @@ not return only one asset.
 - Examples: `NVIDIA` -> `US:NVDA`; `Broadcom` -> `US:AVGO`;
   `Advanced Micro Devices` -> `US:AMD`; `Micron Technology` -> `US:MU`;
   `Astera Labs` -> `US:ALAB`.
+- Treat items separated by newlines, commas, semicolons, bullets, pipes, or numbering as
+  independent candidates. Recognise every candidate independently. Do not merge two
+  adjacent lines merely because one is a company name and the next is a ticker.
+- When an explicit exchange-qualified ticker is present, use that ticker to identify the
+  asset. Do not relabel it with an adjacent company name unless the input clearly shows
+  that both forms refer to the same company.
 - A company mention is an explicit mention of that company's stock. Do not miss assets
   earlier in a long paragraph, list, numbered list, or truncated input.
 - Ignore industries, investment styles, and broad themes such as "AI industry",

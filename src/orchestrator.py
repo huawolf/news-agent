@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 
 from src.auth import ENERGY_PULL_DUPLICATE, ENERGY_PULL_NEW
+from src.ai_failure_guard import assert_processing_available
 from src.config import get_output_language, get_sync_config, get_server_url
 from src.db.models import SYSTEM_REPORTER, VISIBLE_SCORE_FLOOR, FetchSource, Signal, UserProfile
 from src.db.repositories import (
@@ -287,6 +288,7 @@ async def pull_shared_signals(session: Session, config: dict, client: MasterSync
 
 
 async def run_slaver_fetch_cycle(session: Session, config: dict, *, owner: str, user_id: str, token: str, now: datetime | None = None, mcp_client: MasterMCPClient | None = None) -> FetchCycleReport:
+    assert_processing_available("slaver_fetch")
     now = now or datetime.now(timezone.utc)
     master_url = get_server_url(config)
     if not master_url:

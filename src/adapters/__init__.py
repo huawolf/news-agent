@@ -2,8 +2,9 @@
 
 Every adapter is one ``fetch_source`` row whose ``kind`` selects the collector and
 whose ``params`` JSON carries that collector's settings — the old
-``config.json`` ``sections.<name>.*`` blocks are gone. ``enabled`` on the row is
-the only switch.
+``config.json`` ``sections.<name>.*`` blocks are gone. ``enabled`` controls
+regular fetch sources. The GitHub Trending pipeline has a dedicated schedule,
+which is its execution switch.
 
 All adapters emit the same entry shape as :func:`src.fetcher.parse_feed_entries`
 so scoring, three-level dedup and persistence need no per-adapter branches.
@@ -79,16 +80,22 @@ def select_adapter_sources(
     sources: Sequence[FetchSource],
     *,
     is_master: bool = True,
+    include_disabled_kinds: Sequence[str] = (),
 ) -> List[FetchSource]:
     """Rows this instance is allowed to run.
 
-    ``enabled`` is the single per-row switch (§4.1). Feed pages are dispatched
-    separately after RSS, and GitHub Trending is master-only.
+    Regular collections use the per-row ``enabled`` switch. A dedicated
+    pipeline may explicitly own a kind's execution switch and include its
+    disabled parameter rows. Feed pages are dispatched separately after RSS,
+    and GitHub Trending is master-only.
     """
+    always_enabled = set(include_disabled_kinds)
     rows = []
     for source in sources:
         kind = (source.kind or "").strip()
-        if not source.enabled or not is_adapter_kind(kind):
+        if not is_adapter_kind(kind):
+            continue
+        if not source.enabled and kind not in always_enabled:
             continue
         if kind == KIND_FEED or (not is_master and kind in MASTER_ONLY_KINDS):
             continue
@@ -126,6 +133,7 @@ async def fetch_adapter_sources(
     session: Optional[Session] = None,
     *,
     is_master: bool = True,
+    include_disabled_kinds: Sequence[str] = (),
 ) -> Dict[str, List[Dict]]:
     """Run every eligible adapter row concurrently, keyed by ``source.id``.
 
@@ -133,7 +141,11 @@ async def fetch_adapter_sources(
     other adapters still have entries to score. Failures are logged, stamped on
     the row, and the source is simply absent from the result.
     """
-    adapters = select_adapter_sources(sources, is_master=is_master)
+    adapters = select_adapter_sources(
+        sources,
+        is_master=is_master,
+        include_disabled_kinds=include_disabled_kinds,
+    )
     if not adapters:
         return {}
 

@@ -26,6 +26,7 @@ import logging
 from typing import Any, Iterable, Optional, Sequence
 
 from src.api.serializers import signal_items
+from src.config import get_output_language
 from src.db.repositories import (
     PUBLIC_TARGET,
     get_github_cache,
@@ -34,24 +35,29 @@ from src.db.repositories import (
     record_github_pushes,
     record_signal_pushes,
 )
+from src.github_display import localize_github_item
 from . import send_to_platforms
 
 logger = logging.getLogger(__name__)
 
 
-def _github_item(repo: dict) -> dict:
+def _github_item(repo: dict, *, locale: str = "", main_locale: str = "en") -> dict:
     """Map a ``github_cache`` payload entry to the digest item shape.
 
     The renderer reads title / url / summary. The scorer's summary (main
     locale) is preferred over the raw one-liner description, and the star
     count lives in ``stars_total``.
     """
-    full_name = str(repo.get("full_name") or "").strip()
+    localized = localize_github_item(repo, locale, main_locale)
+    full_name = str(localized.get("full_name") or "").strip()
+    display_name = str(localized.get("name") or "").strip()
     return {
-        "title": full_name or str(repo.get("url") or ""),
-        "url": repo.get("url"),
-        "summary": str(repo.get("summary") or repo.get("description") or "").strip(),
-        "stars": repo.get("stars") or repo.get("stars_total"),
+        "title": display_name or full_name or str(localized.get("url") or ""),
+        "url": localized.get("url"),
+        "summary": str(
+            localized.get("summary") or localized.get("description") or ""
+        ).strip(),
+        "stars": localized.get("stars") or localized.get("stars_total"),
     }
 
 
@@ -193,6 +199,7 @@ def _github_section(
     config: dict,
     *,
     limits: dict,
+    locale: str = "",
     target_id: str = PUBLIC_TARGET,
     exclude_ids: set[str],
 ) -> list:
@@ -209,9 +216,9 @@ def _github_section(
     )
     cache = get_github_cache(session)
     if cache:
-        # The cached GitHub payload is locale-independent raw text, so it is
-        # shared by every locale unchanged. The payload keys are mapped to the
-        # digest item shape the markdown renderer expects.
+        # New cache entries carry the scorer's bilingual fields; legacy entries
+        # fall back to the main-locale display text. Map the selected variant to
+        # the shape the markdown renderer expects.
         candidates = sorted(
             (
                 repo
@@ -221,7 +228,11 @@ def _github_section(
             key=lambda repo: repo.get("first_seen_at") or "",
             reverse=True,
         )
-        return [_github_item(repo) for repo in candidates][: limits["github"]]
+        main_locale = get_output_language(config)
+        return [
+            _github_item(repo, locale=locale, main_locale=main_locale)
+            for repo in candidates
+        ][: limits["github"]]
     rows = [
         item
         for item in recent_signals(session, hours=24, is_github=True, limit=100)

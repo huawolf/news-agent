@@ -192,12 +192,11 @@ async def check(
 
 
 def apply_url_duplicate(session: Session, candidate: Dict) -> bool:
-    """Cheap URL-only dedup used before quota reservation and translation.
+    """Cheap URL-only dedup used before quota reservation.
 
-    Master reports may still need a translation call, and a reporter's daily
-    scoring budget must not be consumed by a URL that is already stored.  This
-    helper therefore runs the deterministic URL gate alone; the full URL+BM25
-    pass still runs later on the translated text.
+    A reporter's daily scoring budget must not be consumed by a URL that is
+    already stored. This helper therefore runs the deterministic URL gate
+    alone; the full URL+BM25 pass still runs later on prepared text.
     """
     canonical = candidate.get("canonical_url") or ""
     if not canonical:

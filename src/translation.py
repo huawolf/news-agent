@@ -1,15 +1,17 @@
-"""Target-locale translation for the master's shared pool.
+"""Bilingual persistence helpers and legacy translation-queue support.
 
 The main ``signal`` table stores one locale — the instance's ``output_language``.
-This module fills the other locales into ``signal_translation`` and is the only
-writer of that table.
+Active collection and MCP-report paths now receive both locales from the
+scoring call and write the complementary one directly through
+``store_scored_translations``. They no longer enqueue translation work.
 
-Two rules shape the design:
+The older queued worker functions remain as a compatibility layer for existing
+rows and explicitly invoked maintenance paths. The active guarantees are:
 
 - ``content`` is never translated. It is the source-language body and stays as
   it is in every locale.
-- A translation failure never touches the signal. The row records the error and
-  the portal serves the main-table text with ``fallback: true``.
+- A missing or failed complementary locale never hides the signal; readers fall
+  back to the main-table text.
 """
 from __future__ import annotations
 
@@ -134,6 +136,39 @@ def store_reported_translation(
         keywords=list(prepared.get("keywords") or []),
         status=TRANSLATION_COMPLETED,
     )
+
+
+def store_scored_translations(
+    session: Session,
+    signal_id: str,
+    prepared: Dict,
+    *,
+    main_locale: str,
+) -> int:
+    """Store complementary locales produced by the scoring model.
+
+    Scoring returns both ``zh`` and ``en`` fields in one call, so these rows are
+    completed localizations rather than queued translation work.
+    """
+    stored = 0
+    for locale in ("zh", "en"):
+        if locale == main_locale:
+            continue
+        title = str(prepared.get(f"title_{locale}") or "").strip()
+        summary = str(prepared.get(f"summary_{locale}") or "").strip()
+        if not title and not summary:
+            continue
+        queue_translation(
+            session,
+            signal_id,
+            locale,
+            title=title,
+            summary=summary,
+            keywords=list(prepared.get(f"keywords_{locale}") or []),
+            status=TRANSLATION_COMPLETED,
+        )
+        stored += 1
+    return stored
 
 
 def _parse_translation_response(response: str) -> List[Dict]:
@@ -521,5 +556,6 @@ __all__ = [
     "resolve_locale",
     "run_translation_cycle",
     "store_reported_translation",
+    "store_scored_translations",
     "translate_items",
 ]

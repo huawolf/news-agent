@@ -155,6 +155,61 @@ def _try_load_config() -> Dict:
 DEFAULT_DEDUP_QUERY_TOKENS = 10
 
 
+def get_decision_config(config: Dict) -> Dict:
+    """Settings for the pre-LLM duplicate and low-quality decision gate."""
+    configured = config.get("decision")
+    decision = dict(configured or {})
+    enabled_default = configured is not None
+    return {
+        "enabled": bool(decision.get("enabled", enabled_default)),
+        "model": str(decision.get("model") or "typesafe/jev-1.16").strip(),
+        "endpoint": str(
+            decision.get("endpoint")
+            or "https://openrouter.ai/api/alpha/decisions"
+        ).strip(),
+        "api_key_name": str(
+            decision.get("apiKeyName") or "OPENROUTER_API_KEY"
+        ).strip(),
+        "prompt": str(decision.get("prompt") or "prompts/decision.md").strip(),
+        "request_timeout": max(1, int(decision.get("request_timeout", 180))),
+        "batch_size": min(100, max(1, int(decision.get("batch_size", 100)))),
+        "recent_titles_limit": max(
+            0, int(decision.get("recent_titles_limit", 100))
+        ),
+        "min_keep_confidence": min(
+            1.0,
+            max(0.0, float(decision.get("min_keep_confidence", 0.5))),
+        ),
+    }
+
+
+def get_failure_control_config(config: Dict) -> Dict:
+    """Shared retry, alert and pause policy for decision and scoring calls."""
+    settings = dict(config.get("failure_control") or {})
+    lark = dict(settings.get("lark") or {})
+    push_feishu = dict((config.get("push") or {}).get("feishu") or {})
+    return {
+        "retry_delay_seconds": max(
+            0, int(settings.get("retry_delay_seconds", 60))
+        ),
+        "alert_after_failures": max(
+            1, int(settings.get("alert_after_failures", 3))
+        ),
+        "pause_after_alerts": max(
+            1, int(settings.get("pause_after_alerts", 3))
+        ),
+        "lark_enabled": bool(lark.get("enabled", True)),
+        "lark_api_key_name": str(
+            lark.get("apiKeyName")
+            or push_feishu.get("apiKeyName")
+            or "FEISHU_WEBHOOK_URL"
+        ).strip(),
+        "lark_timeout_seconds": max(
+            1, int(lark.get("request_timeout", 30))
+        ),
+    }
+
+
 def get_dedup_config(config: Dict) -> Dict:
     dedup = dict(config.get("dedup") or {})
     return {
@@ -377,8 +432,7 @@ def get_output_language(config: Dict) -> str:
 def get_content_languages(config: Dict) -> list[str]:
     """Every locale the portal must serve, main-table locale first.
 
-    A single entry means this instance is single-language and no translation
-    worker runs at all.
+    A single entry means the portal serves the main locale only.
     """
     primary = get_output_language(config)
     configured = config.get("content_languages")
@@ -398,15 +452,11 @@ def get_target_locales(config: Dict) -> list[str]:
 
 
 def get_translation_config(config: Dict) -> Dict:
-    """Master-only translation worker settings.
+    """Legacy translation-queue settings retained for compatibility.
 
-    A slaver that imports a signal already has it in its own ``output_language``,
-    so translating would only produce a locale it never serves; the worker is
-    therefore disabled for anything that is not a master.
-
-    GitHub trending display text is authored in the main locale (the scorer
-    rewrites the name and summary), so its translation targets are the same
-    ``targets`` rule as signals: every served locale except the main one.
+    Active scoring and GitHub cache paths no longer schedule this queue; they
+    persist bilingual fields produced by the scorer. This accessor remains for
+    older rows and direct maintenance calls.
     """
     translation = dict(config.get("translation") or {})
     targets = get_target_locales(config)
@@ -480,8 +530,18 @@ def get_future_signals_config(config: Dict) -> Dict:
         "max_events_per_asset": max(1, int(future.get("max_events_per_asset", 5))),
         "max_concurrent_requests": max(1, int(future.get("max_concurrent_requests", 1))),
         "request_timeout": max(1, int(future.get("request_timeout", 120))),
-        "max_retries": max(0, int(future.get("max_retries", 2))),
         "assets": assets,
+    }
+
+
+def get_github_trending_schedule_config(config: Dict) -> Dict:
+    """Separate daily schedule for the master-only GitHub Trending cache."""
+    schedule = dict(config.get("schedule") or {})
+    settings = dict(schedule.get("github_trending") or {})
+    return {
+        "enabled": bool(settings.get("enabled", True)),
+        "cron": str(settings.get("cron") or "0 0 * * *").strip(),
+        "timezone": str(settings.get("timezone") or "UTC").strip(),
     }
 
 
@@ -503,9 +563,6 @@ def get_futu_watchlist_news_config(config: Dict) -> Dict:
                 symbol_map[canonical_key] = clean_value
     return {
         "enabled": bool(settings.get("enabled", False)),
-        "prompt": str(
-            settings.get("prompt") or "prompts/futu_news_batch.md"
-        ).strip(),
         "minimum_cycle_minutes": max(
             60, int(settings.get("minimum_cycle_minutes", 60))
         ),
@@ -514,7 +571,6 @@ def get_futu_watchlist_news_config(config: Dict) -> Dict:
         ),
         "request_timeout": max(1, int(settings.get("request_timeout", 10))),
         "node_binary": str(settings.get("node_binary") or "").strip(),
-        "minimum_score": min(100, max(81, int(settings.get("minimum_score", 81)))),
         "symbol_map": symbol_map,
     }
 

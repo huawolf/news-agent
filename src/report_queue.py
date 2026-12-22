@@ -12,7 +12,8 @@ from typing import Any, Dict, Iterable, List
 
 from sqlalchemy import and_, or_, select, update
 
-from src.config import get_report_config
+from src.ai_failure_guard import AiProcessingPausedError, is_processing_paused
+from src.config import get_failure_control_config, get_report_config
 from src.db.models import ReportQueue
 from src.db.session import is_postgres, session_scope
 
@@ -199,6 +200,48 @@ def fail_report_job(job: ReportJob, error: str, config: Dict[str, Any]) -> Dict[
     }
 
 
+def pause_report_job(
+    job: ReportJob, error: str, config: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Return the current job to the queue while AI processing is paused.
+
+    The nine failed API attempts already produced the alert and pause. They
+    must not consume the separate report-queue attempt budget as well.
+    """
+    policy = get_failure_control_config(config)
+    now = datetime.now(timezone.utc)
+    available_at = now + timedelta(
+        seconds=max(0, int(policy["retry_delay_seconds"]))
+    )
+    result = {
+        "outcome": "retry_scheduled",
+        "attempt": max(0, job.attempts - 1),
+        "reason": "ai_processing_paused",
+        "error": error.splitlines()[0] if error else "",
+        "available_at": available_at.isoformat(),
+    }
+    with session_scope() as session:
+        session.execute(
+            update(ReportQueue)
+            .where(ReportQueue.id == job.id)
+            .values(
+                status="pending",
+                attempts=max(0, job.attempts - 1),
+                available_at=available_at,
+                last_error=error[:16000],
+                result=result,
+                locked_at=None,
+                lease_until=None,
+                updated_at=now,
+            )
+        )
+    return {
+        "status": "pending",
+        "available_at": available_at,
+        "result": result,
+    }
+
+
 async def process_available_reports(
     config: Dict[str, Any], limit: int | None = None
 ) -> List[Dict[str, Any]]:
@@ -206,9 +249,12 @@ async def process_available_reports(
 
     Claiming, processing and completion keep separate transaction boundaries.
     The processing function itself opens only short transactions around its
-    database reads and writes, never around translation or LLM calls.
+    database reads and writes, never around LLM calls.
     """
     from src.master_mcp import process_report_entry
+
+    if is_processing_paused():
+        return []
 
     report = get_report_config(config)
     jobs = claim_report_jobs(
@@ -285,6 +331,37 @@ async def process_available_reports(
                 )
         except asyncio.CancelledError:
             raise
+        except AiProcessingPausedError as exc:
+            error_trace = (
+                f"{type(exc).__name__}: {exc}\n\n{traceback.format_exc()}"
+            )
+            failure = pause_report_job(job, error_trace, config)
+            results.append(
+                {
+                    "id": job.id,
+                    "status": failure["status"],
+                    "error": str(exc),
+                    "available_at": failure["available_at"].isoformat(),
+                }
+            )
+            logger.warning(
+                "report queue paused id=%s queue_batch_id=%s user=%s "
+                "retry_at=%s reason=%r %s",
+                job.id,
+                job.queue_batch_id,
+                job.user_id,
+                failure["available_at"].isoformat(),
+                str(exc),
+                _payload_log(job.payload),
+            )
+            audit_logger.warning(
+                "report paused queue_id=%s user=%s reason=%r %s",
+                job.id,
+                job.user_id,
+                str(exc),
+                _payload_log(job.payload),
+            )
+            break
         except Exception as exc:  # noqa: BLE001 - one row must not stop the worker
             error_trace = (
                 f"{type(exc).__name__}: {exc}\n\n{traceback.format_exc()}"

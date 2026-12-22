@@ -387,13 +387,13 @@ def watchlist_asset_counts(
     ]
 
 
-def recent_titles_for_dedup(
+def recent_titles_for_decision(
     session: Session,
     *,
     min_final_score: float,
     limit: int,
 ) -> List[Dict[str, Any]]:
-    """The newest high-scoring titles used as LLM duplicate-reference context."""
+    """The newest high-scoring titles used by the pre-LLM decision gate."""
     rows = session.scalars(
         select(Signal)
         .where(

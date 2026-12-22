@@ -2,11 +2,11 @@
 
 Only the master instance runs this adapter; a slaver consumes the master's
 ``github_cache`` instead (§5.1, §5.6 step 8). Every entry carries an
-``is_github`` marker plus the raw ``github`` payload; the fetch pipeline never
-turns a repo into a signal — no dedup, no signal row — but it does rank the
-deep-dive candidates with the shared ``score_batch`` prompt and keeps only the
-top repos by score in the cache snapshot. The digest suppresses repeats via
-its push-history window (``github_push``).
+``is_github`` marker plus the raw ``github`` payload. The dedicated daily
+pipeline scores the deep-dive candidates with the GitHub prompt and keeps only
+the top repos by score in the cache snapshot. Repositories never enter the
+signal deduplication path or the ``signal`` table. The digest suppresses
+repeats via its push-history window (``github_push``).
 """
 from __future__ import annotations
 

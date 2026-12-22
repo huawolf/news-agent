@@ -87,7 +87,7 @@ Reasons for the read-only whitelist:
 
 - `score` is recomputed by master so one scoring policy governs the shared pool.
 - `sectors` must come from master's current enabled sector list.
-- Master detects the source locale from the submitted title and content, then translates the signal into both supported languages. Keywords are generated for both languages during the same translation call.
+- Master scores each accepted signal once. The scoring response directly contains Chinese and English titles, summaries, and keyword lists, and master stores the configured main locale plus the complementary `signal_translation` row.
 - `origin` and `reported_by` are derived from the verified JWT; accepting them from the body would allow forgery.
 
 Example response:
@@ -125,11 +125,13 @@ scored == inserted + hidden
 energy_credited == inserted
 ```
 
-`rejected` carries the zero-based input `index` and the candidate URL. Reason prefixes are stable and machine-readable: `missing_required_field: <field>`, `invalid_field: <field>`, `too_long: <field>`, `invalid_url`, `untranslated: item`, and `quota_exceeded: daily scoring limit`.
+`rejected` carries the zero-based input `index` and the candidate URL. Reason prefixes are stable and machine-readable: `missing_required_field: <field>`, `invalid_field: <field>`, `too_long: <field>`, `invalid_url`, `low_quality: decision model rejected the item`, and `quota_exceeded: daily scoring limit`.
 
 `inserted` counts publicly visible new signals. `hidden` counts scored rows hidden by the visibility floor or a quality flag. `scored` is their sum. `energy_credited` equals `inserted`; a fully duplicate batch credits zero.
 
-The daily quota is reserved after URL deduplication and before translation, BM25, and scoring. It is keyed by `(user_id, usage_date)` in UTC, updated atomically, and persisted across requests and sessions. URL duplicates do not consume quota.
+The daily quota is checked after URL deduplication and before the decision gate. Duplicate and low-quality items do not consume scoring slots; a slot is reserved after scoring and before persistence. The quota is keyed by `(user_id, usage_date)` in UTC and persisted across requests and sessions.
+
+Decision and scoring API failures retry in place after 60 seconds. Failures 3, 6 and 9 send Lark alerts. At failure 9 the worker pauses and returns the current queue row to `pending` with `last_error` and `result.reason = ai_processing_paused`. The row retains its prior queue-attempt count and is not written to `signal` or charged energy.
 
 ### 9.4 Tool: `get_server_info`
 
@@ -212,13 +214,13 @@ The entire batch is validated before any write. If any item is invalid, the batc
 3.  Validate each item; missing, overlong, or invalid-URL items enter rejected
 4.  Normalize assets and validate direction
 5.  URL deduplication when a URL exists
-6.  Reserve the reporter's daily scoring quota; over-limit items enter rejected
-7.  Detect the source language and translate the signal into both supported languages; failure rejects the item
+6.  Check the reporter's daily scoring quota; over-limit items enter rejected
+7.  Run the JEV decision gate; duplicate and low-quality items terminate before scoring
 8.  BM25 deduplication for all remaining items; high-threshold matches archive only
-9.  Batch-score non-duplicates for main-language score, sectors, assets, direction, title, summary, and keywords
+9.  Batch-score decision survivors once for scores, sectors, assets, direction, and Chinese/English titles, summaries, and keywords
 10. Split visible and hidden rows; score < 60 or any quality flag writes a hidden row
-11. Persist with origin = slaver:<user_id> and reported_by = <user_id>; write translations as specified in 6.3
-12. Credit +1 for each visible new signal; hidden rows receive no energy and no translation
+11. Persist with origin = slaver:<user_id> and reported_by = <user_id>; write the main locale to `signal` and the complementary locale to `signal_translation` as specified in 6.3
+12. Credit +1 for each visible new signal; hidden rows receive no energy
 ```
 
 ---
@@ -236,7 +238,7 @@ The entire batch is validated before any write. If any item is invalid, the batc
 | `GET` | `/api/server/reporters/{user_id}/signals` | Complete public reporter history. Supports sector, text, direction, region, asset, optional `min_score`, locale, and pagination. No seven-day window; still requires `score >= 60`. |
 | `GET` | `/api/server/watchlist-assets` | Watched assets and seven-day hit counts under the current filters. Zero-count rows included. A signed-in caller sees their own list; otherwise the shared `public` list. |
 | `GET` | `/api/server/sectors` | Enabled sectors and keyword hints for portal filters. |
-| `GET` | `/api/server/github-trending` | Rolling seven-day GitHub cache with `score`, `summary`, `name`, and `first_seen_at`. `locale` overlays completed translations. |
+| `GET` | `/api/server/github-trending` | Rolling seven-day GitHub cache with `score`, `summary`, `name`, and `first_seen_at`. `locale` selects the scorer-produced bilingual cache fields, with legacy completed `github_translation` rows as a read fallback. |
 | `GET` | `/api/server/sources` | Shared source catalogue used by slaver for overlap detection. |
 | `GET` | `/api/server/yields` | Current yield snapshot, sorted by Today APY descending. Supports exact `protocol` and `chain` filters. |
 

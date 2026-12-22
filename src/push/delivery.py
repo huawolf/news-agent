@@ -219,6 +219,7 @@ def build_delivery(
             session,
             config,
             limits=limits,
+            locale=content_locale,
             target_id=target_id,
             exclude_ids=selected,
         )

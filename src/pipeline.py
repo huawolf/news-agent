@@ -1,17 +1,20 @@
-"""The single fetch pipeline shared by master and slaver (§5.1).
+"""Signal collection pipeline shared by master, slaver and Futu.
 
-Both modes run the same cycle on the same ``schedule.fetch_interval_minutes``; only the
-source range differs. The order is fixed and not interchangeable:
+The regular fetch cycle runs on ``schedule.fetch_interval_minutes``. GitHub
+Trending has a separate daily cache job but reuses the shared adapter, quality
+and bilingual scoring primitives. The signal order is fixed and not
+interchangeable:
 
-    RSS conditional fetch → slaver-only BrowserWorker Feed pages → built-in adapters
+    RSS conditional fetch → slaver-only BrowserWorker Feed pages → signal adapters
       → 24h freshness filter
       → quality gate
+      → URL / BM25 pre-deduplication
+      → LLM decision gate for event duplicates and low-quality content
       → batch LLM scoring (sectors read from the ``sector`` table)
       → asset normalisation + sector filtering (inside the scorer)
       → dedup: URL → BM25
-      → insert ``signal`` with ``first_seen_at`` set at write time
-      → queue target-locale translations (master only)
-      → score GitHub candidates and refresh the GitHub cache (master only)
+      → insert ``signal`` with ``first_seen_at`` set at write time and persist
+        the scorer's complementary-language fields
 
 ``first_seen_at`` is generated here rather than taken from the source, because it
 is the window the slaver incremental pull relies on (§5.7); reusing
@@ -27,33 +30,39 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from src.adapters import KIND_RSS, fetch_adapter_sources, fetch_feed_sources
+from src.adapters import (
+    KIND_GITHUB_TRENDING,
+    KIND_RSS,
+    fetch_adapter_sources,
+    fetch_feed_sources,
+)
 from src.adapters.github_trending import DEFAULT_MAX_ITEMS
+from src.ai_failure_guard import assert_processing_available
 from src.db.models import FetchSource, VISIBLE_SCORE_FLOOR
 from src.db.repositories import (
     enabled_sector_specs,
     get_github_cache,
     insert_signal,
     list_sources,
-    recent_titles_for_dedup,
+    recent_titles_for_decision,
     reserve_scoring_slots,
     set_github_cache,
 )
+from src.decision import decide_entries
 from src.db.session import refresh_sqlite_fts
 from src.dedup.pipeline import apply as apply_dedup
 from src.dedup.pipeline import build_corpus_stats, prepare_candidate
 from src.dedup.urls import is_valid_url
 from src.fetcher import STATUS_OK, fetch_all_sources, persist_outcomes
 from src.llm import SCORED_FLAG, score_batch
-from src.config import get_report_config
+from src.config import (
+    get_failure_control_config,
+    get_output_language,
+    get_report_config,
+)
 from src.quotas import quota_window
 from src.ranking import calculate_final_score
-from src.translation import (
-    localize_entries,
-    queue_missing_github_translations,
-    queue_missing_translations,
-    store_reported_translation,
-)
+from src.translation import store_scored_translations
 
 logger = logging.getLogger(__name__)
 
@@ -99,10 +108,10 @@ class FetchCycleReport:
     inserted: int = 0
     hidden: int = 0
     duplicates: int = 0
+    decision_duplicates: int = 0
+    decision_low_quality: int = 0
     quota_rejected: int = 0
-    translations_queued: int = 0
     github_cached: int = 0
-    github_translations_queued: int = 0
     errors: List[str] = field(default_factory=list)
 
 
@@ -181,6 +190,184 @@ def collect_entries(
     return entries
 
 
+async def process_collected_entries(
+    session: Session,
+    config: Dict,
+    raw_entries: Sequence[Dict],
+    *,
+    owner: str,
+    is_master: bool,
+    now: Optional[datetime] = None,
+    report: Optional[FetchCycleReport] = None,
+) -> tuple[FetchCycleReport, List[str]]:
+    """Run collected entries through the canonical scoring and persistence path.
+
+    Source adapters only collect entries. Futu watchlist discovery, RSS and the
+    other built-in adapters all enter this function so quality gating,
+    deterministic deduplication, the pre-LLM decision gate, bilingual LLM
+    scoring and persistence stay identical regardless of how the candidate was
+    collected.
+    """
+    assert_processing_available("signal_processing")
+    now = _utc(now or datetime.now(timezone.utc))
+    cutoff = freshness_cutoff(config, now)
+    if report is None:
+        report = FetchCycleReport(
+            batch_id=f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid4().hex}"
+        )
+    report.entries_fetched = len(raw_entries)
+    entries = [e for e in raw_entries if passes_quality_gate(e, cutoff)]
+    report.entries_dropped = len(raw_entries) - len(entries)
+    if not entries:
+        logger.info("fetch cycle: nothing survived the freshness and quality gates")
+        return report, []
+
+    unique_entries: List[Dict] = []
+    pre_scoring_corpus = build_corpus_stats(session, config)
+    for entry in entries:
+        actual_url = entry.get("link") or ""
+        candidate = {**entry, "url": actual_url}
+        prepared = prepare_candidate(candidate)
+        if prepared is None:
+            continue
+        is_duplicate, _decision = await apply_dedup(
+            session,
+            config,
+            prepared,
+            corpus_stats=pre_scoring_corpus,
+        )
+        if is_duplicate:
+            report.duplicates += 1
+            continue
+        score_key = actual_url or f"urn:news-agent:signal:{uuid4().hex}"
+        unique_entries.append({**entry, "url": actual_url, "link": score_key})
+
+    if not unique_entries:
+        logger.info("fetch cycle: all candidates were duplicates before scoring")
+        return report, []
+
+    decision_history = recent_titles_for_decision(
+        session, min_final_score=80.0, limit=100
+    )
+    decided = await decide_entries(
+        unique_entries,
+        config,
+        recent_titles=decision_history,
+    )
+    report.decision_duplicates = decided.duplicates
+    report.decision_low_quality = decided.low_quality
+    report.duplicates += decided.duplicates
+    report.errors.extend(decided.errors)
+    unique_entries = decided.entries
+    if not unique_entries:
+        logger.info("fetch cycle: decision gate removed every candidate")
+        return report, []
+
+    quota_user_id = (
+        owner[len(OWNER_USER_PREFIX) :]
+        if not is_master and owner.startswith(OWNER_USER_PREFIX)
+        else ""
+    )
+    if quota_user_id:
+        report_config = get_report_config(config)
+        window = quota_window(report_config["quota_timezone"], now)
+        reserved = reserve_scoring_slots(
+            session,
+            quota_user_id,
+            window.usage_date,
+            report_config["daily_limit_per_user"],
+            len(unique_entries),
+        )
+        if reserved < len(unique_entries):
+            report.quota_rejected += len(unique_entries) - reserved
+            logger.info(
+                "fetch cycle quota exhausted user=%s date=%s rejected=%d",
+                quota_user_id,
+                window.usage_date,
+                len(unique_entries) - reserved,
+            )
+            unique_entries = unique_entries[:reserved]
+        if not unique_entries:
+            return report, []
+
+    # Sectors come from the ``sector`` table, never from the seed file: a sector
+    # disabled in the backoffice must disappear from the prompt and from the
+    # allowed-name filter at the same time.
+    sectors = enabled_sector_specs(session)
+    if not sectors:
+        raise RuntimeError("no enabled sector in the sector table; run the seed first")
+
+    scored, score_errors = await score_batch(
+        unique_entries,
+        config.get("llm") or {},
+        sectors,
+        failure_policy=get_failure_control_config(config),
+    )
+    report.errors.extend(score_errors)
+    report.entries_scored = len(scored)
+
+    origin = ORIGIN_MASTER if is_master else slaver_origin(owner)
+    main_locale = get_output_language(config)
+    inserted_ids: List[str] = []
+    for entry in scored:
+        # The decision gate owns deduplication. A missing scoring result is an
+        # incomplete model response, so it must not be counted as a duplicate.
+        if SCORED_FLAG in entry and not entry.get(SCORED_FLAG):
+            message = f"scoring response omitted input {entry.get('link') or '<no-url>'}"
+            report.errors.append(message)
+            logger.warning(message)
+            continue
+        hidden, stored_score = classify_scored_entry(entry)
+        # ``link`` is the scoring correlation key; ``url`` remains optional.
+        candidate = {
+            **entry,
+            "score": stored_score,
+            "url": entry.get("url") if "url" in entry else entry.get("link"),
+        }
+        prepared = prepare_candidate(candidate)
+        if prepared is None:
+            continue
+
+        is_duplicate, _decision = await apply_dedup(session, config, prepared)
+        if is_duplicate:
+            report.duplicates += 1
+            continue
+
+        row = insert_signal(
+            session,
+            _signal_values(prepared, origin=origin, now=now, batch_id=report.batch_id, config=config),
+        )
+        session.flush()
+        refresh_sqlite_fts(session, [row.url_hash])
+        store_scored_translations(
+            session,
+            row.id,
+            prepared,
+            main_locale=main_locale,
+        )
+        if hidden:
+            report.hidden += 1
+        else:
+            inserted_ids.append(row.id)
+            report.inserted += 1
+
+    logger.info(
+        "fetch cycle done owner=%s fetched=%d dropped=%d scored=%d inserted=%d hidden=%d quota_rejected=%d decision_duplicates=%d decision_low_quality=%d duplicates=%d github=%d",
+        owner,
+        report.entries_fetched,
+        report.entries_dropped,
+        report.entries_scored,
+        report.inserted,
+        report.hidden,
+        report.quota_rejected,
+        report.decision_duplicates,
+        report.decision_low_quality,
+        report.duplicates,
+        report.github_cached,
+    )
+    return report, inserted_ids
+
+
 async def run_fetch_cycle(
     session: Session,
     config: Dict,
@@ -190,12 +377,20 @@ async def run_fetch_cycle(
     now: Optional[datetime] = None,
     sources_override: Optional[Sequence[FetchSource]] = None,
 ) -> FetchCycleReport:
-    """Fetch → score → dedup → persist for one cycle."""
+    """Fetch → deterministic pre-dedup → decision → score → persist."""
+    assert_processing_available("fetch")
     now = _utc(now or datetime.now(timezone.utc))
     report = FetchCycleReport(batch_id=f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid4().hex}")
     cutoff = freshness_cutoff(config, now)
 
     sources = list(sources_override) if sources_override is not None else list_sources(session, owner, enabled_only=True)
+    # GitHub Trending is a cache-producing daily job with its own scheduler.
+    # Keeping it out of the regular signal cycle prevents duplicate LLM work.
+    sources = [
+        source
+        for source in sources
+        if (source.kind or "").strip() != KIND_GITHUB_TRENDING
+    ]
     report.sources_total = len(sources)
     if not sources:
         logger.info("fetch cycle: no enabled sources for owner=%s", owner)
@@ -233,202 +428,16 @@ async def run_fetch_cycle(
     )
 
     raw_entries = collect_entries(outcomes, {**adapter_entries, **feed_entries})
-    report.entries_fetched = len(raw_entries)
-
-    entries = [e for e in raw_entries if passes_quality_gate(e, cutoff)]
-    report.entries_dropped = len(raw_entries) - len(entries)
-    if not entries:
-        logger.info("fetch cycle: nothing survived the freshness and quality gates")
-        return report
-
-    # GitHub Trending never becomes a signal row (§5.4): no dedup, no signal
-    # insert. Since 2026-10 the snapshot IS LLM-scored though — the same
-    # ``score_batch`` prompt ranks the deep-dive candidates (their content is
-    # README-backed) and rewrites the display name plus a 3-5 sentence summary
-    # in the main locale; only the top repos by score enter the cache.
-    github_entries = [e for e in entries if e.get("is_github") and e.get("github")]
-    entries = [e for e in entries if not (e.get("is_github") and e.get("github"))]
-    if is_master and github_entries:
-        sectors = enabled_sector_specs(session)
-        scored, score_errors = await score_batch(github_entries, config.get("llm") or {}, sectors)
-        report.errors.extend(score_errors)
-        max_items = int(
-            github_entries[0].get("_github_max_items") or DEFAULT_MAX_ITEMS
-        )
-        snapshot = _github_snapshot(github_entries, scored, max_items)
-        previous = get_github_cache(session)
-        payload = _merge_github_history(
-            previous.payload if previous else [], snapshot, now
-        )
-        set_github_cache(session, payload)
-        report.github_cached = len(payload)
-        report.github_translations_queued = queue_missing_github_translations(
-            session, payload, config
-        )
-
-    unique_entries: List[Dict] = []
-    pre_scoring_corpus = build_corpus_stats(session, config)
-    for entry in entries:
-        actual_url = entry.get("link") or ""
-        candidate = {**entry, "url": actual_url}
-        prepared = prepare_candidate(candidate)
-        if prepared is None:
-            continue
-        is_duplicate, _decision = await apply_dedup(
-            session,
-            config,
-            prepared,
-            corpus_stats=pre_scoring_corpus,
-        )
-        if is_duplicate:
-            report.duplicates += 1
-            continue
-        score_key = actual_url or f"urn:news-agent:signal:{uuid4().hex}"
-        unique_entries.append({**entry, "url": actual_url, "link": score_key})
-
-    if not unique_entries:
-        logger.info("fetch cycle: all candidates were duplicates before scoring")
-        return report
-
-    quota_user_id = (
-        owner[len(OWNER_USER_PREFIX) :]
-        if not is_master and owner.startswith(OWNER_USER_PREFIX)
-        else ""
+    processed, _ = await process_collected_entries(
+        session,
+        config,
+        raw_entries,
+        owner=owner,
+        is_master=is_master,
+        now=now,
+        report=report,
     )
-    if quota_user_id:
-        report_config = get_report_config(config)
-        window = quota_window(report_config["quota_timezone"], now)
-        reserved = reserve_scoring_slots(
-            session,
-            quota_user_id,
-            window.usage_date,
-            report_config["daily_limit_per_user"],
-            len(unique_entries),
-        )
-        if reserved < len(unique_entries):
-            report.quota_rejected += len(unique_entries) - reserved
-            logger.info(
-                "fetch cycle quota exhausted user=%s date=%s rejected=%d",
-                quota_user_id,
-                window.usage_date,
-                len(unique_entries) - reserved,
-            )
-            unique_entries = unique_entries[:reserved]
-        if not unique_entries:
-            return report
-
-    # Sectors come from the ``sector`` table, never from the seed file: a sector
-    # disabled in the backoffice must disappear from the prompt and from the
-    # allowed-name filter at the same time.
-    # Normalize every collected item into the two supported locales before
-    # scoring. The main table stores the configured locale; the source or
-    # complementary translation is stored alongside it.
-    localized = {}
-    if is_master:
-        try:
-            localized = await localize_entries(unique_entries, config)
-        except Exception as error:  # noqa: BLE001 - preserve the fetch pipeline
-            logger.warning(
-                "collection localization failed size=%d error=%s",
-                len(unique_entries),
-                error,
-            )
-    for entry in unique_entries:
-        variant = localized.get(str(entry.get("link") or ""))
-        if not variant:
-            continue
-        entry["title"] = variant.get("title") or entry.get("title", "")
-        entry["summary"] = variant.get("summary") or entry.get("summary", "")
-        entry["_localized"] = variant
-
-    sectors = enabled_sector_specs(session)
-    if not sectors:
-        raise RuntimeError("no enabled sector in the sector table; run the seed first")
-
-    duplicate_titles = (
-        recent_titles_for_dedup(session, min_final_score=80.0, limit=100)
-        if unique_entries
-        else []
-    )
-    scored, score_errors = await score_batch(
-        unique_entries, config.get("llm") or {}, sectors, duplicate_titles
-    )
-    report.errors.extend(score_errors)
-    report.entries_scored = len(scored)
-
-    origin = ORIGIN_MASTER if is_master else slaver_origin(owner)
-    inserted_ids: List[str] = []
-    for entry in scored:
-        # The scoring prompt removes duplicate items from the response instead
-        # of returning a marker. An omitted input is therefore a model-detected
-        # duplicate, not an unscored signal.
-        if SCORED_FLAG in entry and not entry.get(SCORED_FLAG):
-            report.duplicates += 1
-            continue
-        hidden, stored_score = classify_scored_entry(entry)
-        # ``link`` is the scoring correlation key; ``url`` remains optional.
-        candidate = {
-            **entry,
-            "score": stored_score,
-            "url": entry.get("url") if "url" in entry else entry.get("link"),
-        }
-        prepared = prepare_candidate(candidate)
-        if prepared is None:
-            continue
-
-        if entry.get("is_duplicate") and (
-            not entry.get("duplicate_of")
-            or str(entry.get("duplicate_of") or "") in {
-                item["id"] for item in duplicate_titles
-            }
-        ):
-            report.duplicates += 1
-            continue
-
-        is_duplicate, _decision = await apply_dedup(session, config, prepared)
-        if is_duplicate:
-            report.duplicates += 1
-            continue
-
-        row = insert_signal(
-            session,
-            _signal_values(prepared, origin=origin, now=now, batch_id=report.batch_id, config=config),
-        )
-        session.flush()
-        refresh_sqlite_fts(session, [row.url_hash])
-        localized_entry = entry.get("_localized") or {}
-        translation = localized_entry.get("translation") or {}
-        translation_completed = bool(
-            translation.get("locale") and translation.get("title")
-        )
-        if translation_completed:
-            store_reported_translation(session, row.id, str(translation["locale"]), translation)
-        if hidden:
-            report.hidden += 1
-        else:
-            if not translation_completed:
-                inserted_ids.append(row.id)
-            report.inserted += 1
-
-    # Signals without a completed inline translation fall back to the queue.
-    if is_master and inserted_ids:
-        report.translations_queued = queue_missing_translations(
-            session, inserted_ids, config
-        )
-
-    logger.info(
-        "fetch cycle done owner=%s fetched=%d dropped=%d scored=%d inserted=%d hidden=%d quota_rejected=%d duplicates=%d github=%d",
-        owner,
-        report.entries_fetched,
-        report.entries_dropped,
-        report.entries_scored,
-        report.inserted,
-        report.hidden,
-        report.quota_rejected,
-        report.duplicates,
-        report.github_cached,
-    )
-    return report
+    return processed
 
 
 def _github_snapshot(
@@ -436,11 +445,11 @@ def _github_snapshot(
 ) -> List[Dict]:
     """Build the ``github_cache`` payload from the LLM-scored candidates.
 
-    The score decides what reaches the snapshot: the ``max_items`` highest
-    scoring repos win. The LLM ``title`` becomes the localized display name
-    and ``summary`` the 3-5 sentence digest text, both authored in the main
-    locale. When scoring produced nothing usable the snapshot falls back to
-    the raw trending order without any display text.
+    The score decides what reaches the snapshot. The main-locale ``title`` and
+    ``summary`` feed the existing ``name``/``summary`` fields, while the scored
+    bilingual fields are retained for locale selection without another model
+    call. When scoring produced nothing usable the snapshot falls back to the
+    raw trending order without display text.
     """
     if scored:
         ranked = sorted(
@@ -448,15 +457,27 @@ def _github_snapshot(
             key=lambda e: e.get("score") or 0,
             reverse=True,
         )
-        return [
-            {
+        snapshot = []
+        for e in ranked[:max_items]:
+            item = {
                 **e["github"],
                 "score": e.get("score") or 0,
                 "summary": e.get("summary") or "",
                 "name": e.get("title") or "",
             }
-            for e in ranked[:max_items]
-        ]
+            if e.get("keywords"):
+                item["keywords"] = list(e.get("keywords") or [])
+            for locale in ("zh", "en"):
+                title = e.get(f"title_{locale}") or ""
+                summary = e.get(f"summary_{locale}") or ""
+                if title or summary:
+                    item[f"name_{locale}"] = title
+                    item[f"summary_{locale}"] = summary
+                    item[f"keywords_{locale}"] = list(
+                        e.get(f"keywords_{locale}") or []
+                    )
+            snapshot.append(item)
+        return snapshot
     return [e["github"] for e in github_entries][:max_items]
 
 
@@ -510,6 +531,95 @@ def _merge_github_history(
         key=lambda item: (item.get("first_seen_at") or "", item.get("score") or 0),
         reverse=True,
     )
+
+
+async def run_github_trending_cycle(
+    session: Session,
+    config: Dict,
+    *,
+    owner: str = "public",
+    now: Optional[datetime] = None,
+) -> FetchCycleReport:
+    """Fetch and score GitHub Trending, then refresh the rolling cache.
+
+    GitHub has its own daily schedule because it produces a repository cache
+    rather than normal investment signals. It reuses the adapter loader, the
+    quality gate and bilingual batch LLM scorer; only the prompt, output cache
+    and score-based top-N selection are GitHub-specific.
+    """
+    assert_processing_available("github_trending")
+    moment = _utc(now or datetime.now(timezone.utc))
+    cutoff = freshness_cutoff(config, moment)
+    report = FetchCycleReport(
+        batch_id=f"{moment.strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid4().hex}"
+    )
+    sources = [
+        source
+        for source in list_sources(session, owner, enabled_only=False)
+        if (source.kind or "").strip() == KIND_GITHUB_TRENDING
+    ]
+    report.sources_total = len(sources)
+    if not sources:
+        logger.info("github trending: no enabled sources for owner=%s", owner)
+        return report
+
+    adapter_entries = await fetch_adapter_sources(
+        sources,
+        cutoff,
+        session,
+        is_master=True,
+        include_disabled_kinds=(KIND_GITHUB_TRENDING,),
+    )
+    report.sources_failed = sum(source.id not in adapter_entries for source in sources)
+    raw_entries = collect_entries([], adapter_entries)
+    report.entries_fetched = len(raw_entries)
+    github_entries = [
+        entry
+        for entry in raw_entries
+        if passes_quality_gate(entry, cutoff)
+        and entry.get("is_github")
+        and entry.get("github")
+    ]
+    report.entries_dropped = len(raw_entries) - len(github_entries)
+    if not github_entries:
+        logger.info("github trending: no usable repositories for owner=%s", owner)
+        return report
+
+    sectors = enabled_sector_specs(session)
+    llm_config = dict(config.get("llm") or {})
+    prompts = dict(llm_config.get("prompts") or {})
+    prompts["score_batch"] = str(
+        prompts.get("github_score_batch") or "prompts/github_score_batch.md"
+    ).strip()
+    llm_config["prompts"] = prompts
+
+    scored, score_errors = await score_batch(
+        github_entries,
+        llm_config,
+        sectors,
+        failure_policy=get_failure_control_config(config),
+    )
+    report.errors.extend(score_errors)
+    report.entries_scored = len(scored)
+    max_items = int(
+        github_entries[0].get("_github_max_items") or DEFAULT_MAX_ITEMS
+    )
+    snapshot = _github_snapshot(github_entries, scored, max_items)
+    previous = get_github_cache(session)
+    payload = _merge_github_history(
+        previous.payload if previous else [], snapshot, moment
+    )
+    set_github_cache(session, payload)
+    report.github_cached = len(payload)
+    logger.info(
+        "github trending done owner=%s fetched=%d scored=%d cached=%d errors=%d",
+        owner,
+        report.entries_fetched,
+        report.entries_scored,
+        report.github_cached,
+        len(report.errors),
+    )
+    return report
 
 
 def _signal_values(

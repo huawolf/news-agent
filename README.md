@@ -1,6 +1,6 @@
 # News Agent
 
-News Agent is an open-source investment-signal aggregator. It collects RSS feeds and built-in sources, deduplicates items with URL rules and application-level BM25, scores them with an LLM, and delivers personalized digests to Feishu, Discord, Telegram, or a custom endpoint.
+News Agent is an open-source investment-signal aggregator. It collects RSS feeds and built-in sources, removes duplicates with URL rules, application-level BM25 and a pre-LLM decision model, scores the survivors with an LLM, and delivers personalized digests to Feishu, Discord, Telegram, or a custom endpoint.
 
 The product is an **investment researcher**, not a news editor: every signal is expected to carry a sector, related assets, a direction, and a material change worth acting on. See [System Architecture](docs/system-architecture.md) for the implementation contract and its linked architecture documents.
 
@@ -20,10 +20,11 @@ Whether a slaver connects to a master is a configuration detail, not a third mod
 - Collect RSS, Feed pages, Hacker News, Google News, GitHub Trending, and community sources.
 - Deduplicate by normalized URL and application-level BM25 before scoring, then re-check before persistence.
 - Score investment relevance, assign sectors, extract related assets, and classify direction.
-- Translate display fields for bilingual portals while keeping `assets` and `sectors` stable.
+- Return Chinese and English display fields from one scoring call while keeping `assets` and `sectors` stable.
+- Retry failed decision and scoring calls every 60 seconds, send a Lark alert every three consecutive failures, and pause processing after nine failures.
 - Sync the shared signal pool between master and connected slavers; report through Streamable HTTP MCP.
 - Show reporter aliases and reputation (overall and last-10 high-score rates) with complete public history; keep `score < 60` rows hidden and cap each reporter at 100 LLM-scored items per day.
-- Mine dated future catalysts locally with `grok-4.3` and web search, store bilingual signals with score 100, and show them in a Financial Calendar channel while reusing normal search, display and delivery.
+- Mine dated future catalysts locally with `grok-4.3` and web search, store bilingual signals with score 100, and show them in the Future Events channel while reusing normal search, display and delivery.
 - Browse the public portal, manage sources and preferences, and operate a loopback-only local console.
 
 ## Requirements
@@ -65,8 +66,9 @@ Use `config.json` for runtime behavior. Keep secrets in `.env`; the variable nam
 | `database`, `auth` | Database DSN/schema and manai-pic identity settings. A connected slaver uses `auth.main_url` for login; a standalone slaver does not. |
 | `schedule`, `fetch`, `filter` | Fetch enablement/cadence, concurrency/timeouts, and storage-age/score floors. |
 | `tokenizer` | Optional jieba user dictionary and extra stopwords. URL/BM25 deduplication and ranking weights are internal defaults. |
-| `output_language`, `content_languages`, `translation` | Primary output language, additional portal languages, and the master-only translation worker. |
-| `llm` | Scoring endpoint, model, protocol, prompts, retries, and batch limits. |
+| `output_language`, `content_languages` | Primary output language and the additional portal languages. Scoring returns both languages in one call. |
+| `llm` | Scoring endpoint, model, protocol, prompts, and batch limits. |
+| `failure_control` | Shared decision/scoring retry delay, Lark alert cadence, and pause threshold. |
 | `future_signals` | Local daily Grok future-signal job, timezone/cron, lookahead window, and configured asset-area, asset and sector mappings to scan. |
 | `delivery`, `push` | Cron push schedules, section limits, and Feishu/Discord/Telegram/custom targets. |
 | `sync`, `report`, `mcp` | Shared-pool pull window, MCP reporting limits/queues, and server transport settings. |
@@ -108,7 +110,7 @@ uv run news-agent worker
 
 `serve` starts the scheduler and the local web/API service on `127.0.0.1:12301` by default. Interactive API documentation is available at <http://127.0.0.1:12301/docs>.
 
-`worker` processes durable MCP report items. The MCP endpoint validates an upload, writes it to `report_queue`, and returns `status: "queued"` immediately. The worker then performs translation, deduplication, LLM scoring, signal persistence and realtime delivery in a separate process. Failed items retry with exponential backoff and become `failed` after `report.queue_max_attempts`.
+`worker` processes durable MCP report items. The MCP endpoint validates an upload, writes it to `report_queue`, and returns `status: "queued"` immediately. The worker then runs the JEV decision gate, BM25, bilingual LLM scoring, signal persistence and realtime delivery in a separate process. Decision and scoring API failures retry after 60 seconds, send Lark alerts at failures 3, 6 and 9, then pause processing while keeping the current queue item pending. Other queue failures retry with exponential backoff and become `failed` after `report.queue_max_attempts`.
 
 Report receipts and final outcomes are written to the daily `mcp.log` and `audit.log` files under `logs/`. Each entry includes the queue id, verified user, URL, title, source, publication time, assets, processing outcome, direction, score, final score, signal ids and rejection or duplicate reason. The full exception traceback for a failed attempt is stored in `report_queue.last_error`, and the row result records whether the attempt was retried or failed.
 
@@ -174,7 +176,7 @@ Contribution guidelines:
 | `src/` | Runtime package: API, adapters, pipeline, database, deduplication, delivery, and CLI. |
 | `alembic/` | Versioned database migrations. Runs automatically before seed import at startup. |
 | `resources/` | Default RSS/sector/adapter/feed seeds and portal assets. |
-| `prompts/` | Scoring, translation, digest, and asset-recognition prompts. |
+| `prompts/` | Investment scoring, GitHub scoring, digest, and asset-recognition prompts. |
 | `tests/pytest/` | Regression suite using temporary SQLite databases. |
 | `scripts/` | macOS/Linux and Windows install/uninstall helpers. |
 | `docs/` | Architecture, data model, pipelines, APIs, UI, integrations, and status documents. |

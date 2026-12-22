@@ -192,6 +192,7 @@
     "fetching": "Fetching…",
     "fetchComplete": "Fetch completed.",
     "fetchRunning": "The full fetch pipeline is running. Please wait.",
+    "fetchPaused": "AI processing is paused. Check decision/LLM and restart the service.",
     "recentFetchComplete": "Last run completed: {{inserted}} added, {{duplicates}} duplicates.",
     "fetchFailed": "Fetch failed.",
     "keyConfigured": "(API key configured)",

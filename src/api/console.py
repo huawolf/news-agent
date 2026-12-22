@@ -410,6 +410,7 @@ def _save_llm_config(
 
 async def _run_fetch_task(app) -> None:
     from dataclasses import asdict, is_dataclass
+    from src.ai_failure_guard import AiProcessingPausedError
 
     try:
         runner = getattr(app.state, "fetch_runner", None)
@@ -420,6 +421,14 @@ async def _run_fetch_task(app) -> None:
             "status": "completed",
             "started_at": app.state.fetch_state.get("started_at"),
             "report": asdict(report) if is_dataclass(report) else report,
+        }
+    except AiProcessingPausedError as exc:
+        logger.warning("manual fetch cycle paused: %s", exc)
+        app.state.fetch_state = {
+            "status": "paused",
+            "started_at": app.state.fetch_state.get("started_at"),
+            "report": None,
+            "message": "AI 处理已暂停，请排查 decision/LLM 后重启服务。",
         }
     except Exception:
         logger.exception("manual fetch cycle failed")

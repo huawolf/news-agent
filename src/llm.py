@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from src.assets import normalize_assets
+from src.ai_failure_guard import retry_ai_call
 from src.llm_protocol import (
     ANTHROPIC_MESSAGES,
     OPENAI_CHAT,
@@ -128,6 +129,18 @@ def _output_language_instruction(config: Dict, *, json_mode: bool = False) -> st
         "Do not output Chinese fixed labels. Use '[Read original]' instead of '[查看原文]'; "
         "use '## Today’s Insights' instead of '## 今日洞察'; use '## ⭐ GitHub Trends' instead of "
         "'## ⭐ GitHub 趋势'; use 'Daily Brief' or 'Daily Highlights' instead of '每日精选'."
+    )
+
+
+def _bilingual_output_instruction() -> str:
+    """Scoring emits both locales in one call; no translation pass is needed."""
+    return (
+        "Output natural-language fields in both Simplified Chinese and English. "
+        "Use title_zh, summary_zh and keywords_zh for Simplified Chinese, and "
+        "title_en, summary_en and keywords_en for English. Keep JSON keys exactly "
+        "as specified. Do not return plain title, summary or keywords fields. "
+        "Keep product names, company names, model names, repository names and URLs "
+        "unchanged. Asset identifiers and sector names are always language-independent."
     )
 
 
@@ -313,7 +326,6 @@ def _build_batch_prompt(
     preferences: str = "",
     output_language_instruction: str = "",
     sectors: Optional[List[Dict]] = None,
-    duplicate_titles: Optional[List[Dict]] = None,
     short_references: bool = False,
 ) -> str:
     """构建批量评分prompt"""
@@ -337,12 +349,6 @@ def _build_batch_prompt(
         preferences=preferences,
         output_language_instruction=output_language_instruction,
         sectors=_sectors_prompt_block(sectors),
-        recent_titles_json=json.dumps(
-            duplicate_titles or [],
-            ensure_ascii=False,
-            indent=2,
-            default=_json_default,
-        ),
     )
 
 
@@ -432,7 +438,6 @@ def _split_entries_for_batch(
     preferences: str = "",
     output_language_instruction: str = "",
     sectors: Optional[List[Dict]] = None,
-    duplicate_titles: Optional[List[Dict]] = None,
 ) -> List[List[Dict]]:
     """Split entries into batches that fit within ``max_prompt_chars``.
 
@@ -451,7 +456,6 @@ def _split_entries_for_batch(
                 preferences=preferences,
                 output_language_instruction=output_language_instruction,
                 sectors=sectors,
-                duplicate_titles=duplicate_titles,
                 short_references=True,
             )
         )
@@ -504,8 +508,8 @@ def _reconcile_batch_results(
     if len(results) != len(entries) or len(matched_results) != len(entries):
         missing_links = sorted(entry_links - result_links)
         message = (
-            "批次{batch} 评分结果: 输入{input_count}, 返回{output_count}, "
-            "保留{matched_count}, 模型省略({missing_count}): {missing}"
+            "scoring batch {batch}: input={input_count}, returned={output_count}, "
+            "matched={matched_count}, missing={missing_count}: {missing}"
         ).format(
             batch=batch_index + 1,
             input_count=len(entries),
@@ -526,9 +530,9 @@ async def _score_single_batch(
     batch_index: int = 0,
     semaphore: Optional[asyncio.Semaphore] = None,
     sectors: Optional[List[Dict]] = None,
-    duplicate_titles: Optional[List[Dict]] = None,
+    failure_policy: Optional[Dict] = None,
 ) -> Tuple[List[Dict], List[str]]:
-    """对单批entries进行评分，失败后等待指定时间重试"""
+    """Score one batch under the shared retry, alert and pause policy."""
     # 从config获取批量评分提示词路径
     prompt_path = config.get("prompts", {}).get("score_batch", "prompts/score_batch.md")
     preferences = config.get("personal_preferences", "")
@@ -550,84 +554,60 @@ async def _score_single_batch(
         prompt_entries,
         prompt_path,
         preferences=preferences,
-        output_language_instruction=_output_language_instruction(config, json_mode=True),
+        output_language_instruction=_bilingual_output_instruction(),
         sectors=sectors,
-        duplicate_titles=duplicate_titles,
         short_references=True,
     )
 
-    max_retries = int(config.get("batch_max_retries", 1))
-    retry_delay = int(config.get("batch_retry_delay_seconds", 300))
-    total_attempts = 1 + max(0, max_retries)
-    last_exception = None
-
-    for attempt in range(total_attempts):
-        try:
-            if semaphore is not None:
-                async with semaphore:
-                    response = await call_llm(
-                        prompt, config, response_format={"type": "json_object"}
-                    )
-            else:
+    async def call_scoring_api() -> List[Dict]:
+        if semaphore is not None:
+            async with semaphore:
                 response = await call_llm(
                     prompt, config, response_format={"type": "json_object"}
                 )
-
-            results = _parse_score_response(response)
-
-            if not isinstance(results, list):
-                raise ValueError(f"LLM返回的不是数组: {type(results)}")
-
-            for item in results:
-                if isinstance(item, dict):
-                    original_link = str(item.get("link") or "")
-                    if original_link in reference_by_original:
-                        item["link"] = reference_by_original[original_link]
-
-            matched_results, errors = _reconcile_batch_results(
-                prompt_entries, results, batch_index
+        else:
+            response = await call_llm(
+                prompt, config, response_format={"type": "json_object"}
             )
-            for item in matched_results:
-                reference = str(item.get("link") or "")
-                item["link"] = original_link_by_reference.get(reference, reference)
-            if attempt > 0:
-                print(f"✅ 批次{batch_index + 1} 评分重试成功")
-                logger.info("批次%s 评分重试成功 (第%s次尝试)", batch_index + 1, attempt + 1)
-            return matched_results, errors
+        results = _parse_score_response(response)
+        if not isinstance(results, list):
+            raise ValueError(f"LLM返回的不是数组: {type(results)}")
 
-        except Exception as e:
-            last_exception = e
-            if attempt < total_attempts - 1:
-                print(f"⚠️ 批次{batch_index + 1} 评分失败 ({e})，将在 {retry_delay} 秒后重试...")
-                logger.warning(
-                    "LLM scoring batch failed, retrying in %ss: batch=%s error=%s (attempt %s/%s)",
-                    retry_delay,
-                    batch_index + 1,
-                    e,
-                    attempt + 1,
-                    total_attempts,
-                )
-                if retry_delay > 0:
-                    await asyncio.sleep(retry_delay)
+        for item in results:
+            if isinstance(item, dict):
+                original_link = str(item.get("link") or "")
+                if original_link in reference_by_original:
+                    item["link"] = reference_by_original[original_link]
 
-    error_message = _llm_error_message(f"批次{batch_index + 1} 评分失败", last_exception)
-    logger.exception(
-        "LLM scoring batch failed after %s attempts batch=%s entries=%s error_type=%s",
-        total_attempts,
-        batch_index + 1,
-        len(entries),
-        last_exception.__class__.__name__ if last_exception else "Unknown",
+        matched_results, _ = _reconcile_batch_results(
+            prompt_entries, results, batch_index
+        )
+        for item in matched_results:
+            reference = str(item.get("link") or "")
+            item["link"] = original_link_by_reference.get(reference, reference)
+        return matched_results
+
+    matched_results = await retry_ai_call(
+        stage="llm",
+        operation="score_batch",
+        config=dict(failure_policy or {}),
+        call=call_scoring_api,
+        context={
+            "batch_number": batch_index + 1,
+            "batch_size": len(entries),
+            "model": config.get("model"),
+            "base_url": config.get("baseUrl"),
+        },
     )
-    print(f"⚠️ {error_message}")
-    alert_errors = [error_message] if error_message.connection_failure else []
-    return [], alert_errors
+    return matched_results, []
 
 
 async def score_batch(
     entries: List[Dict],
     config: Dict,
     sectors: Optional[List[Dict]] = None,
-    duplicate_titles: Optional[List[Dict]] = None,
+    *,
+    failure_policy: Optional[Dict] = None,
 ) -> Tuple[List[Dict], List[str]]:
     """
     批量评分 - 智能分批处理
@@ -645,7 +625,6 @@ async def score_batch(
     # 获取分批配置
     max_prompt_chars = config.get("max_prompt_chars", 10000)
     max_concurrent_batches = config.get("max_concurrent_batches", 3)
-    consecutive_threshold = int(config.get("batch_consecutive_failure_threshold", 3))
 
     # 分批
     prompt_path = config.get("prompts", {}).get("score_batch", "prompts/score_batch.md")
@@ -654,9 +633,8 @@ async def score_batch(
         max_prompt_chars,
         prompt_path=prompt_path,
         preferences=config.get("personal_preferences", ""),
-        output_language_instruction=_output_language_instruction(config, json_mode=True),
+        output_language_instruction=_bilingual_output_instruction(),
         sectors=sectors,
-        duplicate_titles=duplicate_titles,
     )
     print(
         f"📦 分成 {len(batches)} 个批次评分 (共 {len(entries)} 条, "
@@ -670,58 +648,54 @@ async def score_batch(
             config,
             batch_index=0,
             sectors=sectors,
-            duplicate_titles=duplicate_titles,
+            failure_policy=failure_policy,
         )
-        alert_errors = errors if len(batches) >= consecutive_threshold else []
-        if errors and not alert_errors:
-            logger.warning(
-                "Scoring batch failure did not reach consecutive threshold (%s), skipping alert notification",
-                consecutive_threshold,
-            )
-        return _merge_scores(entries, scores, sectors), alert_errors
+        return _merge_scores(
+            entries,
+            scores,
+            sectors,
+            output_language=config.get("output_language", "en"),
+        ), errors
 
     # 多批并行处理（限制并发数）
     semaphore = asyncio.Semaphore(max_concurrent_batches)
 
     # 并发处理所有批次
     batch_tasks = [
-        _score_single_batch(
-            batch,
-            config,
-            batch_index=batch_index,
-            semaphore=semaphore,
-            sectors=sectors,
-            duplicate_titles=duplicate_titles,
+        asyncio.create_task(
+            _score_single_batch(
+                batch,
+                config,
+                batch_index=batch_index,
+                semaphore=semaphore,
+                sectors=sectors,
+                failure_policy=failure_policy,
+            )
         )
         for batch_index, batch in enumerate(batches)
     ]
-    batch_results = await asyncio.gather(*batch_tasks)
+    try:
+        batch_results = await asyncio.gather(*batch_tasks)
+    except BaseException:
+        for task in batch_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*batch_tasks, return_exceptions=True)
+        raise
 
-    # 合并所有评分结果，并检查连续失败批次数
+    # Merge the results returned by all successful batches.
     all_scores = []
     all_errors = []
-    current_consecutive_failures = 0
-    has_alertable_streak = False
-
     for scores, errors in batch_results:
         all_scores.extend(scores)
-        if errors:
-            current_consecutive_failures += 1
-            all_errors.extend(errors)
-            if current_consecutive_failures >= consecutive_threshold:
-                has_alertable_streak = True
-        else:
-            current_consecutive_failures = 0
+        all_errors.extend(errors)
 
-    alert_errors = all_errors if has_alertable_streak else []
-    if all_errors and not alert_errors:
-        logger.warning(
-            "Scoring batch failures (%s) did not reach consecutive threshold (%s), skipping alert notification",
-            len(all_errors),
-            consecutive_threshold,
-        )
-
-    return _merge_scores(entries, all_scores, sectors), alert_errors
+    return _merge_scores(
+        entries,
+        all_scores,
+        sectors,
+        output_language=config.get("output_language", "en"),
+    ), all_errors
 
 
 WATCHLIST_ASSET_CLASSES = ("stock", "crypto", "commodity")
@@ -967,11 +941,13 @@ def _merge_scores(
     entries: List[Dict],
     scores: List[Dict],
     sectors: Optional[List[Dict]] = None,
+    output_language: str = "en",
 ) -> List[Dict]:
     """将评分结果合并到原始entries中"""
     # 构建link到score的映射
     score_map = {s.get("link"): s for s in scores if s.get("link")}
     known_sectors = sectors or []
+    main_locale = "zh" if output_language == "zh" else "en"
 
     merged = []
     for entry in entries:
@@ -1007,24 +983,40 @@ def _merge_scores(
             score_data.get("assets"), sectors=inferred_sectors or ()
         ) or normalize_assets(entry.get("assets"), sectors=inferred_sectors or ())
 
-        # `keywords` drives signal-to-signal dedup, so an entry the model left
-        # without a usable list still needs the fixed 10 keywords built locally
-        # (§5.2) — same fallback the shared-pool import path uses.
-        keywords = normalize_keywords(score_data.get("keywords"))
-        if not keywords:
-            keywords = build_keywords(
-                f"{entry.get('title', '')} {entry.get('content', '')}"
-            )
+        localized = {}
+        for locale in ("zh", "en"):
+            localized[locale] = {
+                "title": _clean_text(score_data.get(f"title_{locale}")),
+                "summary": _clean_text(score_data.get(f"summary_{locale}")),
+                "keywords": normalize_keywords(
+                    score_data.get(f"keywords_{locale}")
+                ),
+            }
 
-        # `title` and `summary` are display fields the pool shows verbatim, so an
-        # untouched RSS title next to a model-written summary is what produced
-        # mixed-language rows (English title + Chinese summary). Overwrite both
-        # with the configured output language and only fall back to the source
-        # text when the model returned nothing usable for that field.
-        title = _clean_text(score_data.get("title")) or _clean_text(entry.get("title"))
-        summary = _clean_text(score_data.get("summary")) or _clean_text(
+        # Compatibility for old model responses and test fakes. New scoring
+        # responses contain both locales; a legacy plain field belongs only to
+        # the configured main locale and is never copied into the other.
+        if not any(
+            localized[locale]["title"] or localized[locale]["summary"]
+            for locale in ("zh", "en")
+        ):
+            localized[main_locale] = {
+                "title": _clean_text(score_data.get("title")),
+                "summary": _clean_text(score_data.get("summary")),
+                "keywords": normalize_keywords(score_data.get("keywords")),
+            }
+        for locale in ("zh", "en"):
+            item = localized[locale]
+            if not item["keywords"] and (item["title"] or item["summary"]):
+                item["keywords"] = build_keywords(
+                    f"{item['title']} {item['summary']}"
+                )
+
+        title = localized[main_locale]["title"] or _clean_text(entry.get("title"))
+        summary = localized[main_locale]["summary"] or _clean_text(
             entry.get("summary")
         )
+        keywords = localized[main_locale]["keywords"]
         content = _clean_text(score_data.get("content")) or _clean_text(
             entry.get("content")
         )
@@ -1038,6 +1030,9 @@ def _merge_scores(
         ):
             low_content = True
         if low_content:
+            for locale in ("zh", "en"):
+                localized[locale]["title"] = ""
+                localized[locale]["summary"] = ""
             title = ""
             summary = ""
 
@@ -1048,15 +1043,15 @@ def _merge_scores(
             {
                 **entry,
                 "title": title,
+                "title_zh": localized["zh"]["title"],
+                "title_en": localized["en"]["title"],
                 "score": score_value,
                 "summary": summary,
+                "summary_zh": localized["zh"]["summary"],
+                "summary_en": localized["en"]["summary"],
                 "content": content,
                 "quality_score": score_data.get("quality_score", 0),
                 "interest_score": score_data.get("interest_score", 0),
-                # Compatibility with older models: accept the legacy marker,
-                # but the current prompt omits duplicate items entirely.
-                "is_duplicate": bool(score_data.get("is_duplicate", False)),
-                "duplicate_of": str(score_data.get("duplicate_of") or ""),
                 # A daily/weekly roundup carries several unrelated events in
                 # one row. The prompt tells the model to flag it (§5.1) and
                 # the pipeline drops it instead of storing a row that reads
@@ -1070,6 +1065,8 @@ def _merge_scores(
                 # price recaps, event announcements, version notes, rumour.
                 "is_low_value": bool(score_data.get("is_low_value", False)),
                 "keywords": keywords,
+                "keywords_zh": localized["zh"]["keywords"],
+                "keywords_en": localized["en"]["keywords"],
                 "assets": assets,
                 "direction": direction,
                 "sectors": filtered_sectors,

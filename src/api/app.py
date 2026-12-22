@@ -18,11 +18,17 @@ from src.api.master import router as master_router
 from src.api.reporters import router as reporters_router
 from src.api.slaver import router as slaver_router
 from src.api.ui import backoffice, portal, slaver_console, user_settings
+from src.ai_failure_guard import (
+    AiProcessingPausedError,
+    is_future_signals_paused,
+    is_processing_paused,
+    reset_ai_failure_guard,
+)
 from src.app_logging import configure_logging
 from src.config import get_mode, load_config
-from src.config import get_translation_config
 from src.config import get_future_signals_config
 from src.config import get_futu_watchlist_news_config
+from src.config import get_github_trending_schedule_config
 from src.db.bootstrap import bootstrap, resolve_owner
 from src.db.session import dispose_engine
 from src.db.session import session_scope
@@ -58,6 +64,7 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        reset_ai_failure_guard()
         paths = ensure_runtime_dirs()
         configure_logging(
             paths["logs"],
@@ -110,6 +117,14 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
             lock = app.state.fetch_lock
             if lock.locked():
                 return
+            if is_processing_paused():
+                app.state.fetch_state = {
+                    "status": "paused",
+                    "started_at": None,
+                    "report": None,
+                    "message": "AI 处理已暂停，请排查 decision/LLM 后重启服务。",
+                }
+                return
             await lock.acquire()
             app.state.fetch_state = {
                 "status": "running",
@@ -122,6 +137,14 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                     "status": "completed",
                     "started_at": app.state.fetch_state["started_at"],
                     "report": report.__dict__ if report is not None else None,
+                }
+            except AiProcessingPausedError as exc:
+                logger.warning("scheduled fetch cycle paused: %s", exc)
+                app.state.fetch_state = {
+                    "status": "paused",
+                    "started_at": app.state.fetch_state["started_at"],
+                    "report": None,
+                    "message": "AI 处理已暂停，请排查 decision/LLM 后重启服务。",
                 }
             except Exception:
                 logger.exception("scheduled fetch cycle failed")
@@ -186,25 +209,34 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
             if not submit_delivery(job):
                 await job()
 
-        async def translation_job() -> None:
-            # Own session and own lock: the queue is shared with the fetch
-            # cycle that fills it, and a failed translation must never roll
-            # back a fetch transaction.
-            from src.translation import run_translation_cycle
-
-            lock = app.state.translation_lock
+        async def github_trending_job() -> None:
+            if get_mode(app.state.config) != "master":
+                return
+            if is_processing_paused():
+                return
+            lock = app.state.github_trending_lock
             if lock.locked():
                 return
             await lock.acquire()
             try:
+                from src.pipeline import run_github_trending_cycle
+
                 with session_scope() as session:
-                    await run_translation_cycle(session, app.state.config)
-            except Exception:
-                logger.exception("scheduled translation cycle failed")
+                    report = await run_github_trending_cycle(
+                        session, app.state.config
+                    )
+                for error in report.errors:
+                    logger.warning("github trending scoring failed: %s", error)
+            except AiProcessingPausedError as exc:
+                logger.warning("scheduled GitHub Trending cycle paused: %s", exc)
+            except Exception:  # noqa: BLE001 - preserve the service process
+                logger.exception("scheduled GitHub Trending cycle failed")
             finally:
                 lock.release()
 
         async def future_signals_job() -> None:
+            if is_future_signals_paused():
+                return
             settings = get_future_signals_config(app.state.config)
             if not settings["enabled"] or not settings["assets"]:
                 return
@@ -246,12 +278,16 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
 
                     if not submit_delivery(job):
                         await job()
+            except AiProcessingPausedError as exc:
+                logger.warning("scheduled future-signal cycle paused: %s", exc)
             except Exception:  # noqa: BLE001 - preserve the service process
                 logger.exception("scheduled future-signal cycle failed")
             finally:
                 lock.release()
 
         async def futu_watchlist_news_job() -> None:
+            if is_processing_paused():
+                return
             settings = get_futu_watchlist_news_config(app.state.config)
             if (
                 not settings["enabled"]
@@ -280,20 +316,21 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
 
                     if not submit_delivery(job):
                         await job()
+            except AiProcessingPausedError as exc:
+                logger.warning("scheduled Futu watchlist-news batch paused: %s", exc)
             except Exception:  # noqa: BLE001 - preserve the service process
                 logger.exception("scheduled Futu watchlist-news batch failed")
             finally:
                 lock.release()
 
         def apply_schedule() -> None:
-            """(Re)build the fetch and push jobs from the current config.
+            """(Re)build all recurring jobs from the current config.
 
             Called once at startup and again whenever the console saves new
             delivery settings, so an interval or push-time change takes effect
-            without a restart. The scheduler owns the jobs; the fetch interval
-            lives in ``schedule.fetch_interval_minutes`` and the IM pushes in
-            ``delivery.schedules`` (interpreted in
-            ``delivery.timezone``).
+            without a restart. Each pipeline owns an explicit job id and
+            trigger. The scheduler configuration therefore controls pipelines
+            independently instead of coupling them to the regular fetch cycle.
             """
             if not scheduler.running:
                 return
@@ -314,6 +351,30 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                 fetch_job_ref = scheduler.get_job("fetch")
                 if fetch_job_ref is not None:
                     fetch_job_ref.remove()
+
+            github_schedule = get_github_trending_schedule_config(
+                app.state.config
+            )
+            if github_schedule["enabled"] and get_mode(app.state.config) == "master":
+                try:
+                    github_timezone = ZoneInfo(github_schedule["timezone"])
+                except Exception:
+                    github_timezone = ZoneInfo("UTC")
+                scheduler.add_job(
+                    github_trending_job,
+                    CronTrigger.from_crontab(
+                        github_schedule["cron"], timezone=github_timezone
+                    ),
+                    id="github_trending",
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=1800,
+                )
+            else:
+                github_job_ref = scheduler.get_job("github_trending")
+                if github_job_ref is not None:
+                    github_job_ref.remove()
             for job in scheduler.get_jobs():
                 if job.id.startswith("push:"):
                     job.remove()
@@ -395,18 +456,6 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                 if existing_job is not None:
                     existing_job.remove()
 
-        translation_settings = get_translation_config(app.state.config)
-        if translation_settings["enabled"]:
-            scheduler.add_job(
-                translation_job,
-                "interval",
-                minutes=translation_settings["interval_minutes"],
-                id="translation",
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-                misfire_grace_time=300,
-            )
         app.state.apply_schedule = apply_schedule
         scheduler.start()
         apply_schedule()
@@ -432,9 +481,9 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
     app = FastAPI(title="News Agent", lifespan=lifespan)
     app.state.config = runtime_config
     app.state.fetch_lock = asyncio.Lock()
-    app.state.translation_lock = asyncio.Lock()
     app.state.future_signals_lock = asyncio.Lock()
     app.state.futu_watchlist_news_lock = asyncio.Lock()
+    app.state.github_trending_lock = asyncio.Lock()
     from src.futu_watchlist_news import FutuWatchlistNewsRuntime
 
     app.state.futu_watchlist_news_runtime = FutuWatchlistNewsRuntime()
