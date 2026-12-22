@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run ruff check src alembic
+      - run: uv build
+      - run: |
+          uv run python -m json.tool config.json.example > /dev/null
+          uv run python -m json.tool resources/sectors.seed.json > /dev/null
+          uv run python -m json.tool resources/adapters.seed.json > /dev/null
+          uv run python -m json.tool resources/feeds.seed.json > /dev/null
+          uv run python -m json.tool resources/retired_sources.seed.json > /dev/null
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

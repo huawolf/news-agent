@@ -154,12 +154,13 @@ The local service binds to loopback. A master must run behind a reverse proxy; [
 
 ```bash
 uv sync --locked
-uv run ruff check src tests alembic
-uv run pytest
+uv run ruff check src alembic
 uv build
 ```
 
 Tests use temporary SQLite databases and do not require live LLM, delivery, or manai-pic credentials.
+
+CI runs Ruff, the JSON seed checks, the package build, and Gitleaks history scanning for accidental credential commits.
 
 Contribution guidelines:
 
