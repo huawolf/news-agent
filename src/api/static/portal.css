@@ -107,6 +107,33 @@ h1 {
   gap: 10px;
 }
 
+.github-link {
+  width: 38px;
+  height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--stroke);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  color: #cbc4d6;
+  text-decoration: none;
+  transition: color 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+}
+
+.github-link svg {
+  width: 21px;
+  height: 21px;
+  fill: currentColor;
+}
+
+.github-link:hover,
+.github-link:focus-visible {
+  border-color: rgba(166, 75, 241, 0.72);
+  background: rgba(166, 75, 241, 0.12);
+  color: #fff;
+}
+
 .language-switch {
   gap: 2px;
   padding: 3px;
@@ -158,22 +185,28 @@ h1 {
 }
 
 .telegram-join {
-  min-height: 38px;
+  width: 38px;
+  height: 38px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 8px 13px;
+  padding: 0;
   border: 1px solid rgba(38, 165, 228, 0.52);
   border-radius: 10px;
   background: rgba(38, 165, 228, 0.14);
-  color: #d9f3ff;
-  font-size: 13px;
-  font-weight: 650;
+  color: #56c4f4;
   text-decoration: none;
-  white-space: nowrap;
+  transition: color 0.16s ease, border-color 0.16s ease, background 0.16s ease;
 }
 
-.telegram-join:hover {
+.telegram-join svg {
+  width: 21px;
+  height: 21px;
+  fill: currentColor;
+}
+
+.telegram-join:hover,
+.telegram-join:focus-visible {
   border-color: rgba(38, 165, 228, 0.82);
   background: rgba(38, 165, 228, 0.23);
   color: #fff;
