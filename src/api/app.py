@@ -29,6 +29,7 @@ from src.config import get_mode, load_config
 from src.config import get_future_signals_config
 from src.config import get_futu_watchlist_news_config
 from src.config import get_github_trending_schedule_config
+from src.config import get_price_move_events_config
 from src.db.bootstrap import bootstrap, resolve_owner
 from src.db.session import dispose_engine
 from src.db.session import session_scope
@@ -65,6 +66,10 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         reset_ai_failure_guard()
+        fetch_logger = logging.getLogger("src.pipeline")
+        github_logger = logging.getLogger("src.pipeline")
+        future_logger = logging.getLogger("src.future_signals")
+        futu_logger = logging.getLogger("src.futu_watchlist_news")
         paths = ensure_runtime_dirs()
         configure_logging(
             paths["logs"],
@@ -139,7 +144,7 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                     "report": report.__dict__ if report is not None else None,
                 }
             except AiProcessingPausedError as exc:
-                logger.warning("scheduled fetch cycle paused: %s", exc)
+                fetch_logger.warning("scheduled fetch cycle paused: %s", exc)
                 app.state.fetch_state = {
                     "status": "paused",
                     "started_at": app.state.fetch_state["started_at"],
@@ -147,7 +152,7 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                     "message": "AI 处理已暂停，请排查 decision/LLM 后重启服务。",
                 }
             except Exception:
-                logger.exception("scheduled fetch cycle failed")
+                fetch_logger.exception("scheduled fetch cycle failed")
                 app.state.fetch_state = {
                     "status": "failed",
                     "started_at": app.state.fetch_state["started_at"],
@@ -226,11 +231,11 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                         session, app.state.config
                     )
                 for error in report.errors:
-                    logger.warning("github trending scoring failed: %s", error)
+                    github_logger.warning("github trending scoring failed: %s", error)
             except AiProcessingPausedError as exc:
-                logger.warning("scheduled GitHub Trending cycle paused: %s", exc)
+                github_logger.warning("scheduled GitHub Trending cycle paused: %s", exc)
             except Exception:  # noqa: BLE001 - preserve the service process
-                logger.exception("scheduled GitHub Trending cycle failed")
+                github_logger.exception("scheduled GitHub Trending cycle failed")
             finally:
                 lock.release()
 
@@ -256,7 +261,7 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                         owner=owner,
                         is_master=get_mode(app.state.config) == "master",
                     )
-                logger.info(
+                future_logger.info(
                     "future-signal cycle completed assets=%s/%s inserted=%s "
                     "duplicates=%s errors=%s",
                     report.assets_succeeded,
@@ -266,7 +271,7 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                     len(report.errors),
                 )
                 for error in report.errors:
-                    logger.warning("future-signal asset failed: %s", error)
+                    future_logger.warning("future-signal asset failed: %s", error)
                 if report.inserted_ids:
                     async def job() -> None:
                         with session_scope() as session:
@@ -279,9 +284,9 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                     if not submit_delivery(job):
                         await job()
             except AiProcessingPausedError as exc:
-                logger.warning("scheduled future-signal cycle paused: %s", exc)
+                future_logger.warning("scheduled future-signal cycle paused: %s", exc)
             except Exception:  # noqa: BLE001 - preserve the service process
-                logger.exception("scheduled future-signal cycle failed")
+                future_logger.exception("scheduled future-signal cycle failed")
             finally:
                 lock.release()
 
@@ -317,9 +322,9 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
                     if not submit_delivery(job):
                         await job()
             except AiProcessingPausedError as exc:
-                logger.warning("scheduled Futu watchlist-news batch paused: %s", exc)
+                futu_logger.warning("scheduled Futu watchlist-news batch paused: %s", exc)
             except Exception:  # noqa: BLE001 - preserve the service process
-                logger.exception("scheduled Futu watchlist-news batch failed")
+                futu_logger.exception("scheduled Futu watchlist-news batch failed")
             finally:
                 lock.release()
 
@@ -460,6 +465,27 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
         scheduler.start()
         apply_schedule()
         app.state.scheduler = scheduler
+        price_runtime = app.state.price_move_events_runtime
+        price_settings = get_price_move_events_config(app.state.config)
+        if price_settings["enabled"] and get_mode(app.state.config) == "master":
+            from src.push.runner import run_realtime_delivery, submit_delivery
+
+            async def deliver_price_event(signal_ids: list[str]) -> None:
+                async def job() -> None:
+                    with session_scope() as session:
+                        await run_realtime_delivery(
+                            session,
+                            app.state.config,
+                            signal_ids=signal_ids,
+                        )
+
+                if not submit_delivery(job):
+                    await job()
+
+            price_runtime.start(
+                app.state.config,
+                on_inserted=deliver_price_event,
+            )
         mcp = None
         try:
             if get_mode(app.state.config) == "master":
@@ -471,6 +497,7 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
             else:
                 yield
         finally:
+            await price_runtime.stop()
             await stop_delivery_worker()
             if mcp_client is not None:
                 await mcp_client.close()
@@ -485,8 +512,10 @@ def create_app(config: dict | str | Path | None = None) -> FastAPI:
     app.state.futu_watchlist_news_lock = asyncio.Lock()
     app.state.github_trending_lock = asyncio.Lock()
     from src.futu_watchlist_news import FutuWatchlistNewsRuntime
+    from src.price_move_events import PriceMoveEventRuntime
 
     app.state.futu_watchlist_news_runtime = FutuWatchlistNewsRuntime()
+    app.state.price_move_events_runtime = PriceMoveEventRuntime()
     app.state.fetch_state = {"status": "idle", "started_at": None, "report": None}
     app.mount(
         "/static",

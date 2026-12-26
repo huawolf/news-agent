@@ -197,10 +197,12 @@ Adjust relevance according to these preferences:
 
 ## Return contract
 
-- Return exactly one item for every input, with its `link` matching exactly once.
+- Return one result for every input item, with its `link` matching exactly once.
 - Emit valid JSON with no Markdown, commentary, or unlisted fields. Escape quotes inside strings.
 - A normal signal requires non-empty `title_zh`, `title_en`, `summary_zh`, and `summary_en`.
 - Never omit an input or return duplicate markers. Duplicate and low-quality filtering has already run before this call.
+
+## Input data
 
 Scoring input JSON array:
 

@@ -79,6 +79,7 @@ class _FailureController:
                 self.name,
                 self.state.consecutive_failures,
                 self.state.alerts_triggered,
+                extra={"pipeline": f"{self.name}_ai_control"},
             )
             self.state = AiFailureState()
         return self.state.paused
@@ -184,11 +185,12 @@ def _write_shared_pause(path: Path, state: AiFailureState) -> bool:
         )
         os.replace(temporary, path)
     except OSError as error:
-        logger.exception(
+        logger.error(
             "unable to persist shared AI pause state path=%s error_type=%s error=%r",
             path,
             type(error).__name__,
             _one_line(error),
+            extra={"pipeline": "ai_failure_control"},
         )
         try:
             temporary.unlink(missing_ok=True)
@@ -202,7 +204,10 @@ def _clear_shared_pause(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
     except OSError:
-        logger.exception("unable to clear shared AI pause state")
+        logger.error(
+            "unable to clear shared AI pause state",
+            extra={"pipeline": "ai_failure_control"},
+        )
 
 
 _processing_controller = _FailureController(
@@ -306,7 +311,7 @@ async def send_lark_alert(
     try:
         await platform.send(content, title)
     except Exception as error:  # noqa: BLE001 - alert delivery must not hide the outage
-        logger.exception(
+        logger.error(
             "lark alert delivery failed key_name=%s error_type=%s error=%r",
             api_key_name,
             type(error).__name__,
@@ -324,13 +329,15 @@ async def _retry_ai_call(
     call: Callable[[], Awaitable[T]],
     context: Optional[Dict[str, Any]] = None,
     controller: _FailureController,
+    pipeline: str = "",
 ) -> T:
     """Retry one AI call under an isolated failure controller.
 
-    Every failed attempt is logged with a traceback. Failures 3, 6 and 9 send
-    Lark alerts. The ninth consecutive failure writes the controller's pause
-    marker. A successful call resets that controller's consecutive counter.
+    Every failed attempt and state transition is logged as one structured line.
+    Failures 3, 6 and 9 send Lark alerts. The ninth consecutive failure writes
+    the controller's pause marker. A successful call resets the counter.
     """
+    log_context = {"pipeline": pipeline or stage}
     policy = _resolve_policy(config)
     retry_delay = int(policy["retry_delay_seconds"])
     alert_every = int(policy["alert_after_failures"])
@@ -399,7 +406,7 @@ async def _retry_ai_call(
                 )
 
             next_retry = "" if paused else _utc_after(retry_delay)
-            logger.exception(
+            logger.warning(
                 "ai call failed control=%s stage=%s operation=%s attempt=%d "
                 "consecutive_failures=%d pause_at=%d alert_due=%s "
                 "alert_number=%d paused=%s retry_delay_seconds=%d "
@@ -418,6 +425,7 @@ async def _retry_ai_call(
                 type(error).__name__,
                 _one_line(error),
                 _context_text(context),
+                extra=log_context,
             )
 
             if alert_due:
@@ -448,6 +456,7 @@ async def _retry_ai_call(
                         alert_number,
                         failure_count,
                         paused,
+                        extra=log_context,
                     )
 
             if paused:
@@ -461,6 +470,7 @@ async def _retry_ai_call(
                     alert_number,
                     pause_at,
                     controller.state.pause_reason,
+                    extra=log_context,
                 )
                 raise AiProcessingPausedError(
                     f"{controller.subject} paused after {failure_count} consecutive "
@@ -486,6 +496,7 @@ async def _retry_ai_call(
                 previous_failures,
                 previous_alerts,
                 _context_text(context),
+                extra=log_context,
             )
         return result
 
@@ -497,6 +508,7 @@ async def retry_ai_call(
     config: Dict[str, Any],
     call: Callable[[], Awaitable[T]],
     context: Optional[Dict[str, Any]] = None,
+    pipeline: str = "",
 ) -> T:
     """Retry a decision or scoring call under the shared processing guard."""
     return await _retry_ai_call(
@@ -506,6 +518,7 @@ async def retry_ai_call(
         call=call,
         context=context,
         controller=_processing_controller,
+        pipeline=pipeline,
     )
 
 
@@ -516,6 +529,7 @@ async def retry_future_signal_call(
     config: Dict[str, Any],
     call: Callable[[], Awaitable[T]],
     context: Optional[Dict[str, Any]] = None,
+    pipeline: str = "future_signals",
 ) -> T:
     """Retry a Grok call under the independent future-signal guard."""
     return await _retry_ai_call(
@@ -525,6 +539,7 @@ async def retry_future_signal_call(
         call=call,
         context=context,
         controller=_future_signals_controller,
+        pipeline=pipeline,
     )
 
 

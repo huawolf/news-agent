@@ -111,6 +111,27 @@
             {"asset_area": "GLOBAL", "asset": "US:NVDA", "sectors": ["股票"]}
         ]
     },
+    "price_move_events": {
+        "enabled": true,
+        "model": "grok-4.3",
+        "baseUrl": "https://api.x.ai/v1",
+        "apiKeyName": "XAI_API_KEY",
+        "prompt": "prompts/price_move_event.md",
+        "window_minutes": 60,
+        "threshold_pct": 2.0,
+        "retrigger_pct": 2.0,
+        "cooldown_minutes": 60,
+        "lookback_minutes": 60,
+        "max_futu_items": 20,
+        "futu_timeout": 10,
+        "futu_node_binary": "",
+        "futu_symbol_map": {},
+        "request_timeout": 120,
+        "max_concurrent_analyses": 1,
+        "exchange_info_url": "https://fapi.binance.com/fapi/v1/exchangeInfo",
+        "market_stream_url": "wss://fstream.binancefuture.com",
+        "contract_refresh_minutes": 1440
+    },
     "futu_watchlist_news": {
         "enabled": false,
         "minimum_cycle_minutes": 60,

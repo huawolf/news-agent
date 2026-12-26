@@ -534,6 +534,56 @@ def get_future_signals_config(config: Dict) -> Dict:
     }
 
 
+def get_price_move_events_config(config: Dict) -> Dict:
+    """Settings for Binance price-triggered Futu and Grok event analysis."""
+    from src.assets import normalize_asset
+
+    settings = dict(config.get("price_move_events") or {})
+    raw_map = settings.get("futu_symbol_map") or {}
+    symbol_map = {}
+    if isinstance(raw_map, dict):
+        for key, value in raw_map.items():
+            canonical = normalize_asset(key) or str(key or "").strip().upper()
+            symbol = str(value or "").strip().upper()
+            if canonical and symbol:
+                symbol_map[canonical] = symbol
+    return {
+        "enabled": bool(settings.get("enabled", False)),
+        "model": str(settings.get("model") or "grok-4.3").strip(),
+        "base_url": str(settings.get("baseUrl") or "https://api.x.ai/v1").strip(),
+        "api_key_name": str(settings.get("apiKeyName") or "XAI_API_KEY").strip(),
+        "prompt": str(
+            settings.get("prompt") or "prompts/price_move_event.md"
+        ).strip(),
+        "window_minutes": max(1, int(settings.get("window_minutes", 60))),
+        "threshold_pct": abs(float(settings.get("threshold_pct", 2.0))),
+        "retrigger_pct": abs(float(settings.get("retrigger_pct", 2.0))),
+        "cooldown_minutes": max(1, int(settings.get("cooldown_minutes", 60))),
+        "lookback_minutes": max(1, int(settings.get("lookback_minutes", 60))),
+        "max_futu_items": min(
+            20, max(1, int(settings.get("max_futu_items", 20)))
+        ),
+        "futu_timeout": max(1, int(settings.get("futu_timeout", 10))),
+        "futu_node_binary": str(settings.get("futu_node_binary") or "").strip(),
+        "futu_symbol_map": symbol_map,
+        "request_timeout": max(1, int(settings.get("request_timeout", 120))),
+        "max_concurrent_analyses": max(
+            1, int(settings.get("max_concurrent_analyses", 1))
+        ),
+        "exchange_info_url": str(
+            settings.get("exchange_info_url")
+            or "https://fapi.binance.com/fapi/v1/exchangeInfo"
+        ).strip(),
+        "market_stream_url": str(
+            settings.get("market_stream_url")
+            or "wss://fstream.binancefuture.com"
+        ).strip(),
+        "contract_refresh_minutes": max(
+            1, int(settings.get("contract_refresh_minutes", 1440))
+        ),
+    }
+
+
 def get_github_trending_schedule_config(config: Dict) -> Dict:
     """Separate daily schedule for the master-only GitHub Trending cache."""
     schedule = dict(config.get("schedule") or {})

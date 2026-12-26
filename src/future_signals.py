@@ -23,7 +23,6 @@ from src.config import (
     get_content_languages,
     get_future_signals_config,
     get_output_language,
-    resolve_env_value,
 )
 from src.db.models import SYSTEM_REPORTER
 from src.db.repositories import (
@@ -37,6 +36,7 @@ from src.dedup.pipeline import build_corpus_stats, prepare_candidate
 from src.dedup.tokenizer import normalize_keywords
 from src.pipeline import ORIGIN_MASTER, slaver_origin
 from src.regions import normalize_signal_region
+from src.xai_responses import call_xai_responses
 
 logger = logging.getLogger(__name__)
 
@@ -147,69 +147,22 @@ def _output_schema() -> Dict:
     }
 
 
-def _response_text(data: Dict) -> str:
-    value = data.get("output_text")
-    if isinstance(value, str) and value.strip():
-        return value
-    parts: List[str] = []
-    for item in data.get("output") or []:
-        if not isinstance(item, dict) or item.get("type") != "message":
-            continue
-        for part in item.get("content") or []:
-            if isinstance(part, dict) and part.get("type") == "output_text":
-                parts.append(str(part.get("text") or ""))
-    return "".join(parts)
-
-
-def _json_payload(text_value: str) -> Dict:
-    text_value = (text_value or "").strip()
-    try:
-        value = json.loads(text_value)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text_value, re.DOTALL)
-        if not match:
-            raise ValueError("future-signal response contains no JSON object") from None
-        value = json.loads(match.group())
-    if not isinstance(value, dict) or not isinstance(value.get("items"), list):
-        raise ValueError("future-signal response has no items array")
-    return value
-
-
 async def _call_grok(
     prompt: str,
     *,
     config: Dict,
 ) -> Dict:
-    import aiohttp
-
     settings = get_future_signals_config(config)
-    api_key = resolve_env_value(config, settings["api_key_name"])
-    if not api_key:
-        raise ValueError(f"environment variable {settings['api_key_name']} is required")
-    url = f"{settings['base_url'].rstrip('/')}/responses"
-    payload = {
-        "model": settings["model"],
-        "input": [{"role": "user", "content": prompt}],
-        "tools": [{"type": "web_search"}],
-        "text": {
-            "format": {
-                "type": "json_schema",
-                "name": "future_signals",
-                "schema": _output_schema(),
-                "strict": True,
-            }
-        },
-    }
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    timeout = aiohttp.ClientTimeout(total=settings["request_timeout"])
-    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-        async with session.post(url, headers=headers, json=payload) as response:
-            if response.status != 200:
-                body = await response.text()
-                raise RuntimeError(
-                    f"xAI API error {response.status}: {body[:500]}"
-                )
-            return _json_payload(_response_text(await response.json()))
+    result = await call_xai_responses(
+        prompt,
+        config=config,
+        settings=settings,
+        schema=_output_schema(),
+        schema_name="future_signals",
+    )
+    if not isinstance(result.get("items"), list):
+        raise ValueError("future-signal response has no items array")
+    return result
 
 
 def _event_at(value: object) -> tuple[Optional[datetime], str]:
@@ -396,6 +349,7 @@ async def run_future_signal_cycle(
             result = await retry_future_signal_call(
                 stage="future_signals",
                 operation="grok_api",
+                pipeline="future_signals",
                 config=config,
                 call=lambda: _call_grok(prompt, config=config),
                 context={

@@ -25,6 +25,7 @@ Whether a slaver connects to a master is a configuration detail, not a third mod
 - Sync the shared signal pool between master and connected slavers; report through Streamable HTTP MCP.
 - Show reporter aliases and reputation (overall and last-10 high-score rates) with complete public history; keep `score < 60` rows hidden and cap each reporter at 100 LLM-scored items per day.
 - Mine dated future catalysts locally with `grok-4.3` and web search, store bilingual signals with score 100, and show them in the Future Events channel while reusing normal search, display and delivery.
+- Watch one Binance combined `bookTicker` WebSocket for listed US-equity perpetuals plus BTC/ETH, trigger Futu and Grok event research after a one-hour midpoint move above 2%, store only confirmed directional events, and suppress rapid repeats in process memory.
 - Browse the public portal, manage sources and preferences, and operate a loopback-only local console.
 
 ## Requirements
@@ -70,6 +71,7 @@ Use `config.json` for runtime behavior. Keep secrets in `.env`; the variable nam
 | `llm` | Scoring endpoint, model, protocol, prompts, and batch limits. |
 | `failure_control` | Shared decision/scoring retry delay, Lark alert cadence, and pause threshold. |
 | `future_signals` | Local daily Grok future-signal job, timezone/cron, lookahead window, and configured asset-area, asset and sector mappings to scan. |
+| `price_move_events` | Master-only Binance price subscription, one-hour and re-trigger thresholds, Futu settings, xAI web-search model, and Binance endpoints for price-triggered event discovery. |
 | `delivery`, `push` | Cron push schedules, section limits, and Feishu/Discord/Telegram/custom targets. |
 | `sync`, `report`, `mcp` | Shared-pool pull window, MCP reporting limits/queues, and server transport settings. |
 | `log` | Log retention. |
@@ -84,7 +86,7 @@ Start from [config.json.example](config.json.example) and [.env.example](.env.ex
 | `NEWS_AGENT_DATA_DIR` | Store the SQLite database and logs outside the project tree. |
 | `NEWS_AGENT_DATABASE_URL` | Override `database.url`, including for Alembic. |
 | `NEWS_AGENT_MEMBERSHIP_DATABASE_URL` | Optional manai-pic membership lookup DSN. |
-| `XAI_API_KEY` | Required when `future_signals.enabled` is true. Authenticates the local `grok-4.3` financial-calendar job. |
+| `XAI_API_KEY` | Required when `future_signals.enabled` or master `price_move_events.enabled` is true. Authenticates local `grok-4.3` calendar and price-event research. |
 | `NEWS_AGENT_ADMINS` | Phone numbers or emails allowed to administer a master; comma-separated or JSON array. |
 | `RSSHUB_BASE` | Override the RSSHub base URL for RSSHub-backed sources. |
 | `BrowserWorker_PORT` / `BrowserWorker_LOCK_FILE` | Point Feed-page collection at an existing BrowserWorker daemon. |
@@ -112,7 +114,7 @@ uv run news-agent worker
 
 `worker` processes durable MCP report items. The MCP endpoint validates an upload, writes it to `report_queue`, and returns `status: "queued"` immediately. The worker then runs the JEV decision gate, BM25, bilingual LLM scoring, signal persistence and realtime delivery in a separate process. Decision and scoring API failures retry after 60 seconds, send Lark alerts at failures 3, 6 and 9, then pause processing while keeping the current queue item pending. Other queue failures retry with exponential backoff and become `failed` after `report.queue_max_attempts`.
 
-Report receipts and final outcomes are written to the daily `mcp.log` and `audit.log` files under `logs/`. Each entry includes the queue id, verified user, URL, title, source, publication time, assets, processing outcome, direction, score, final score, signal ids and rejection or duplicate reason. The full exception traceback for a failed attempt is stored in `report_queue.last_error`, and the row result records whether the attempt was retried or failed.
+Report receipts and final outcomes are written to the daily `mcp.log` file under `logs/`. Fetch pipelines, price-triggered event research, and their AI retries, alerts and pause transitions are written only to `fetch.log`. `app.log` is reserved for web service and API records. Every file record includes a `pipeline=` label. Each report receipt includes the queue id, verified user, URL, title, source, publication time, assets, processing outcome, direction, score, final score, signal ids and rejection or duplicate reason. The full exception traceback for a failed attempt is stored in `report_queue.last_error`, and the row result records whether the attempt was retried or failed.
 
 Manage the per-user web and worker services with:
 

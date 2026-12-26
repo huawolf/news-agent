@@ -224,6 +224,7 @@ async def _decide_chunk(
     return await retry_ai_call(
         stage="decision",
         operation="decision_api",
+        pipeline="decision",
         config=config,
         call=call_decision_api,
         context={

@@ -590,6 +590,7 @@ async def _score_single_batch(
     matched_results = await retry_ai_call(
         stage="llm",
         operation="score_batch",
+        pipeline="llm_scoring",
         config=dict(failure_policy or {}),
         call=call_scoring_api,
         context={
