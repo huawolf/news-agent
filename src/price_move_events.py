@@ -48,6 +48,39 @@ TRIGGER_LINK = "market-move-trigger"
 READY_GRACE_SECONDS = 300.0
 MAX_STREAMS_PER_CONNECTION = 1024
 
+# Binance does not label leveraged or inverse ETFs in exchangeInfo, so keep the
+# current USDⓈ-M universe here and prevent these products from entering the
+# price-move stream. Update this set when Binance lists another such fund.
+LEVERAGED_OR_INVERSE_ETF_ASSETS = frozenset(
+    {
+        "US:AMDL",
+        "US:ANDD",
+        "US:ANUU",
+        "US:DAMD",
+        "US:INTW",
+        "US:KORU",
+        "US:MSTU",
+        "US:MUU",
+        "US:MVLL",
+        "US:NVD",
+        "US:NVDL",
+        "US:RAM",
+        "US:SKDD",
+        "US:SKUU",
+        "US:SNXX",
+        "US:SOXL",
+        "US:SOXS",
+        "US:SQQQ",
+        "US:STXX",
+        "US:TBT",
+        "US:TMF",
+        "US:TQQQ",
+        "US:TSLL",
+        "US:TZA",
+        "US:UVXY",
+    }
+)
+
 
 def _combined_stream_url(base_url: str, streams: List[str]) -> str:
     """Build one Binance combined-stream URL for a complete symbol set."""
@@ -186,7 +219,7 @@ class PriceMoveTracker:
 
 
 def parse_binance_contracts(payload: Dict[str, Any]) -> Dict[str, BinanceContract]:
-    """Select Binance US-equity perpetuals plus BTC/ETH from exchangeInfo."""
+    """Select eligible Binance perpetuals plus BTC/ETH from exchangeInfo."""
     contracts: Dict[str, BinanceContract] = {}
     rows = payload.get("symbols")
     if not isinstance(rows, list):
@@ -215,7 +248,7 @@ def parse_binance_contracts(payload: Dict[str, Any]) -> Dict[str, BinanceContrac
         if row.get("contractType") != "TRADIFI_PERPETUAL" or row.get("underlyingType") != "EQUITY":
             continue
         asset = normalize_asset(f"US:{base}")
-        if asset:
+        if asset and asset not in LEVERAGED_OR_INVERSE_ETF_ASSETS:
             contracts[symbol] = BinanceContract(asset=asset, symbol=symbol, kind="stock")
     return contracts
 

@@ -23,6 +23,7 @@ is the window the slaver incremental pull relies on (§5.7); reusing
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence
@@ -35,9 +36,11 @@ from src.adapters import (
     KIND_RSS,
     fetch_adapter_sources,
     fetch_feed_sources,
+    select_adapter_sources,
 )
 from src.adapters.github_trending import DEFAULT_MAX_ITEMS
 from src.ai_failure_guard import assert_processing_available
+from src.app_logging import quiet_fetch_cycle_logging
 from src.db.models import FetchSource, VISIBLE_SCORE_FLOOR
 from src.db.repositories import (
     enabled_sector_specs,
@@ -379,65 +382,111 @@ async def run_fetch_cycle(
 ) -> FetchCycleReport:
     """Fetch → deterministic pre-dedup → decision → score → persist."""
     assert_processing_available("fetch")
+    started_at = time.monotonic()
     now = _utc(now or datetime.now(timezone.utc))
     report = FetchCycleReport(batch_id=f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}-{uuid4().hex}")
-    cutoff = freshness_cutoff(config, now)
+    with quiet_fetch_cycle_logging():
+        try:
+            cutoff = freshness_cutoff(config, now)
 
-    sources = list(sources_override) if sources_override is not None else list_sources(session, owner, enabled_only=True)
-    # GitHub Trending is a cache-producing daily job with its own scheduler.
-    # Keeping it out of the regular signal cycle prevents duplicate LLM work.
-    sources = [
-        source
-        for source in sources
-        if (source.kind or "").strip() != KIND_GITHUB_TRENDING
-    ]
-    report.sources_total = len(sources)
-    if not sources:
-        logger.info("fetch cycle: no enabled sources for owner=%s", owner)
-        return report
+            sources = (
+                list(sources_override)
+                if sources_override is not None
+                else list_sources(session, owner, enabled_only=True)
+            )
+            # GitHub Trending is a cache-producing daily job with its own
+            # scheduler. Keeping it out of the regular signal cycle prevents
+            # duplicate LLM work.
+            sources = [
+                source
+                for source in sources
+                if (source.kind or "").strip() != KIND_GITHUB_TRENDING
+            ]
+            report.sources_total = len(sources)
+            if not sources:
+                return report
 
-    rss_sources: List[FetchSource] = [s for s in sources if (s.kind or "").strip() == KIND_RSS]
-    fetch_config = dict(config.get("fetch") or {})
-    outcomes = await fetch_all_sources(
-        rss_sources,
-        cutoff,
-        max_workers=int(fetch_config.get("max_workers", 10) or 10),
-        timeout=int(fetch_config.get("timeout", 10) or 10),
-    )
-    persist_outcomes(session, outcomes)
-    report.sources_failed = sum(1 for o in outcomes if o.status == "error")
+            rss_sources: List[FetchSource] = [
+                source
+                for source in sources
+                if (source.kind or "").strip() == KIND_RSS
+            ]
+            fetch_config = dict(config.get("fetch") or {})
+            outcomes = await fetch_all_sources(
+                rss_sources,
+                cutoff,
+                max_workers=int(fetch_config.get("max_workers", 10) or 10),
+                timeout=int(fetch_config.get("timeout", 10) or 10),
+            )
+            persist_outcomes(session, outcomes)
+            report.sources_failed = sum(
+                1 for outcome in outcomes if outcome.status == "error"
+            )
 
-    feed_sources = [
-        source
-        for source in sources
-        if not is_master and source.enabled and source.kind == "feed"
-    ]
-    feed_entries = await fetch_feed_sources(
-        sources,
-        cutoff,
-        session,
-        is_master=is_master,
-    )
-    report.sources_failed += sum(source.id not in feed_entries for source in feed_sources)
+            feed_sources = [
+                source
+                for source in sources
+                if not is_master and source.enabled and source.kind == "feed"
+            ]
+            feed_entries = await fetch_feed_sources(
+                sources,
+                cutoff,
+                session,
+                is_master=is_master,
+            )
+            report.sources_failed += sum(
+                source.id not in feed_entries for source in feed_sources
+            )
 
-    adapter_entries = await fetch_adapter_sources(
-        sources,
-        cutoff,
-        session,
-        is_master=is_master,
-    )
+            adapter_sources = select_adapter_sources(
+                sources,
+                is_master=is_master,
+            )
+            adapter_entries = await fetch_adapter_sources(
+                sources,
+                cutoff,
+                session,
+                is_master=is_master,
+            )
+            report.sources_failed += sum(
+                source.id not in adapter_entries for source in adapter_sources
+            )
 
-    raw_entries = collect_entries(outcomes, {**adapter_entries, **feed_entries})
-    processed, _ = await process_collected_entries(
-        session,
-        config,
-        raw_entries,
-        owner=owner,
-        is_master=is_master,
-        now=now,
-        report=report,
-    )
-    return processed
+            raw_entries = collect_entries(
+                outcomes, {**adapter_entries, **feed_entries}
+            )
+            processed, _ = await process_collected_entries(
+                session,
+                config,
+                raw_entries,
+                owner=owner,
+                is_master=is_master,
+                now=now,
+                report=report,
+            )
+            return processed
+        finally:
+            logger.info(
+                "fetch cycle summary owner=%s sources=%d failed=%d fetched=%d "
+                "dropped=%d duplicates=%d decision_duplicates=%d "
+                "decision_low_quality=%d scored=%d inserted=%d hidden=%d "
+                "quota_rejected=%d errors=%d duration_ms=%d",
+                owner,
+                report.sources_total,
+                report.sources_failed,
+                report.entries_fetched,
+                report.entries_dropped,
+                report.duplicates,
+                report.decision_duplicates,
+                report.decision_low_quality,
+                report.entries_scored,
+                report.inserted,
+                report.hidden,
+                report.quota_rejected,
+                len(report.errors),
+                round((time.monotonic() - started_at) * 1000),
+                extra={"fetch_cycle_summary": True},
+            )
 
 
 def _github_snapshot(

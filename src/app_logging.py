@@ -4,11 +4,17 @@ from __future__ import annotations
 import logging
 import shutil
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 
 
 LOG_NAMES = ("app", "fetch", "push", "web", "mcp")
+
+_quiet_fetch_cycle: ContextVar[bool] = ContextVar(
+    "quiet_fetch_cycle", default=False
+)
 
 ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("src.fetcher", ("fetch",)),
@@ -120,6 +126,25 @@ class _RouteFilter(logging.Filter):
         return self.log_name in _targets(record.name)
 
 
+class _FetchCycleSummaryFilter(logging.Filter):
+    """Collapse a normal fetch cycle to its single summary record."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not _quiet_fetch_cycle.get():
+            return True
+        return bool(getattr(record, "fetch_cycle_summary", False))
+
+
+@contextmanager
+def quiet_fetch_cycle_logging():
+    """Suppress detailed records emitted by one regular fetch cycle."""
+    token = _quiet_fetch_cycle.set(True)
+    try:
+        yield
+    finally:
+        _quiet_fetch_cycle.reset(token)
+
+
 def configure_logging(log_dir: Path, retention_days: int = 30) -> logging.Logger:
     """Attach subsystem file handlers and a console stream exactly once."""
     root = logging.getLogger()
@@ -143,13 +168,16 @@ def configure_logging(log_dir: Path, retention_days: int = 30) -> logging.Logger
         "pipeline=%(pipeline)s %(name)s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    summary_filter = _FetchCycleSummaryFilter()
     for name in LOG_NAMES:
         handler = logging.FileHandler(daily_dir / f"{name}.log", encoding="utf-8")
         handler.setFormatter(formatter)
         handler.addFilter(_RouteFilter(name))
+        handler.addFilter(summary_filter)
         root.addHandler(handler)
 
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(formatter)
+    console.addFilter(summary_filter)
     root.addHandler(console)
     return logging.getLogger("news_agent")
